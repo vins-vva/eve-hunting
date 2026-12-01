@@ -26,7 +26,7 @@ mod poi;
 mod route_card;
 
 use crate::api::{self, Hub, Signature, Space};
-use crate::settings::{self, PageSorts, PoiKind, Settings, ThemeChoice, WindowPlace};
+use crate::settings::{self, NewMinutes, PageSorts, PoiKind, Settings, ThemeChoice, WindowPlace};
 use crate::universe::{self, Hunt, Spot, SpotSecurity, Stats};
 
 /// Time between two EVE-Scout requests.
@@ -35,8 +35,6 @@ const REFRESH_EVERY: Duration = Duration::from_secs(60);
 const STATS_EVERY: Duration = Duration::from_secs(600);
 /// After an ESI failure, retry sooner.
 const STATS_RETRY: Duration = Duration::from_secs(60);
-/// How long a connection that just appeared stays marked "NEW".
-const NEW_FOR: TimeDelta = TimeDelta::minutes(30);
 /// Displayed durations (remaining, age) are recomputed at this pace.
 const CLOCK_TICK: f64 = 20.0;
 /// Range of the hunting spot search, in stargate jumps.
@@ -197,8 +195,13 @@ pub struct State {
 
     // Settings kept between runs
     theme: ThemeChoice,
+    /// How long a connection that just appeared stays marked "NEW" and counted on the taskbar,
+    /// per hub.
+    new_minutes: NewMinutes,
     /// The settings dialog is open.
     settings_open: bool,
+    /// The settings dialog's tab: General or Notifications.
+    settings_tab: SettingsTab,
     /// The reset waiting for its confirmation in the settings dialog.
     confirm_reset: Option<Reset>,
     /// Where the window was (and returns to when un-maximized), as last saved.
@@ -294,7 +297,9 @@ pub fn init_with(saved: &Settings) -> State {
         poi_list_h: saved.poi_list_h.filter(|h| h.is_finite()),
         poi_split_area_h: None,
         theme: saved.theme,
+        new_minutes: saved.new_minutes.checked(),
         settings_open: false,
+        settings_tab: SettingsTab::General,
         confirm_reset: None,
         window_place: saved.window,
         saved: saved.clone(),
@@ -431,6 +436,7 @@ fn snapshot(s: &State) -> Settings {
             .map(|p| PageSorts { connections: (p.sort.0.clone(), desc(p.sort.1)), spots: (p.spot_sort.0.clone(), desc(p.spot_sort.1)) })
             .collect(),
         theme: s.theme,
+        new_minutes: s.new_minutes,
         pois: poi::save(&s.pois),
     }
 }
@@ -501,6 +507,7 @@ fn reset_all(s: &mut State) {
     s.nav.set_width(fresh.nav.width());
     s.nav.set_open(fresh.nav.is_open());
     s.theme = fresh.theme;
+    s.new_minutes = fresh.new_minutes;
     apply(s);
 }
 
@@ -561,6 +568,9 @@ fn update_title(s: &State, tx: &mut Tx) {
     let page = if s.show_poi { "Points of interest" } else { hub_name(s.page().hub) };
     let title = if n > 0 { format!("{APP_NAME} — {page} ({n} new)") } else { format!("{APP_NAME} — {page}") };
     tx.set_title(&title);
+    if !crate::HEADLESS.load(Ordering::Relaxed) {
+        crate::taskbar::set_badge(n);
+    }
 }
 
 /// ⇧Ctrl+B shows and hides the nav; Esc closes a route card, then a POI card.
@@ -877,13 +887,14 @@ fn drag_splitter(s: &mut State, d: &mut Drag) {
 // ---------------------------------------------------------------------------------------------
 // Connection filters and sorting
 
-fn is_new(s: &State, id: &str) -> bool {
-    s.first_seen.get(id).is_some_and(|t| s.now - *t < NEW_FOR)
+fn is_new(s: &State, sig: &Signature) -> bool {
+    let minutes = s.new_minutes.get(sig.hub());
+    s.first_seen.get(&sig.id).is_some_and(|t| s.now - *t < TimeDelta::minutes(minutes.into()))
 }
 
 /// New connections of one hub, or of both.
 fn new_count(s: &State, hub: Option<Hub>) -> usize {
-    s.all.iter().filter(|x| hub.is_none_or(|h| x.hub() == h) && is_new(s, &x.id)).count()
+    s.all.iter().filter(|x| hub.is_none_or(|h| x.hub() == h) && is_new(s, x)).count()
 }
 
 fn keep(s: &State, hub: Hub, sig: &Signature) -> bool {
@@ -894,7 +905,7 @@ fn keep(s: &State, hub: Hub, sig: &Signature) -> bool {
         Space::Wormhole => s.wormhole,
     };
     let size_ok = s.min_size == 0 || sig.size_rank() >= s.min_size as u8;
-    let new_ok = !s.only_new || is_new(s, &sig.id);
+    let new_ok = !s.only_new || is_new(s, sig);
     sig.hub() == hub && space_ok && size_ok && new_ok
 }
 
@@ -917,7 +928,7 @@ fn apply(s: &mut State) {
 
 fn sort(s: &mut State, i: usize, col: &str, dir: SortDir) {
     let mut rows = std::mem::take(&mut s.pages[i].rows);
-    let new: HashSet<String> = rows.iter().filter(|r| is_new(s, &r.id)).map(|r| r.id.clone()).collect();
+    let new: HashSet<String> = rows.iter().filter(|r| is_new(s, r)).map(|r| r.id.clone()).collect();
     let best = |id: &str| s.hunts.get(id).and_then(|h| h.best()).map_or(0, |x| x.act.npc_kills);
     let total = |id: &str| s.hunts.get(id).map_or(0, |h| h.total_npc);
     let route = |sig: &Signature| route_jumps(s, sig).unwrap_or(u32::MAX);
@@ -1100,6 +1111,20 @@ fn settings_dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
         .on_pick(|s: &mut State, i, _| s.theme = ThemeChoice::from_index(i))
         .build(k)
         .key("theme");
+    let durations = settings::NEW_MINUTES.map(settings::new_minutes_label);
+    let durations: Vec<&str> = durations.iter().map(String::as_str).collect();
+    let new_for = |hub: Hub, key: &'static str| {
+        SegmentedControl::new(&durations, settings::NEW_MINUTES.iter().position(|&m| m == s.new_minutes.get(hub)))
+            .label(format!("{} connections stay new for", hub_name(hub)))
+            .fit()
+            .on_pick(move |s: &mut State, i, tx| {
+                s.new_minutes.set(hub, settings::NEW_MINUTES[i]);
+                apply(s);
+                update_title(s, tx);
+            })
+            .build(k)
+            .key(key)
+    };
     // Each reset button; the points of interest and everything ask once more first.
     let reset_control = |which: Reset, label: &'static str, key: &'static str| -> El {
         if s.confirm_reset == Some(which) {
@@ -1138,30 +1163,48 @@ fn settings_dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
     let all_hint = if s.confirm_reset == Some(Reset::All) {
         "Reset everything, points of interest included? This can't be undone."
     } else {
-        "Filters, points of interest, sorts, splitter, nav and theme, as on a first launch. The window stays where it is."
+        "Filters, points of interest, sorts, splitter, nav, theme and new connections' time, as on a first launch. The window stays where it is."
     };
-    let body = col()
-        .key("settings-body")
-        .w_full()
-        .px(16.0)
-        .pb(16.0)
-        .child(section("Theme", "System follows Windows' light or dark mode.", theme))
-        .child(el().w_full().h(1.0).fill(k.c.border_muted).mt(6.0))
-        .child(heading("RESET"))
-        .child(section(
-            "Filters",
-            "Route target, security, ship size, New only and the hunting spots' security, on both pages.",
-            reset_control(Reset::Filters, "Reset filters", "reset-filters"),
-        ))
-        .child(section("Points of interest", &pois_hint, reset_control(Reset::Pois, "Reset points of interest", "reset-pois")))
-        .child(section("Everything", all_hint, reset_control(Reset::All, "Reset all", "reset-all")))
-        .child(
-            text(format!("Settings and points of interest are saved in {}", settings::path().display()))
-                .font(k.ty.small)
-                .color(k.c.text_faint)
-                .truncate()
-                .pt(8.0),
-        );
+    let tabs = SegmentedControl::new(&SettingsTab::ALL.map(SettingsTab::label), Some(s.settings_tab as usize))
+        .label("Settings tab")
+        .on_pick(|s: &mut State, i, _| {
+            s.settings_tab = SettingsTab::ALL[i];
+            s.confirm_reset = None;
+        })
+        .build(k)
+        .key("settings-tabs");
+    let body = col().key("settings-body").w_full().px(16.0).pb(16.0).child(el().w_full().pb(8.0).child(tabs));
+    let body = match s.settings_tab {
+        SettingsTab::Notifications => body
+            .child(heading("NEW CONNECTIONS"))
+            .child(
+                text("How long a connection that just appeared is marked NEW and counted in the nav, the title and the taskbar bubble. Off never marks that hub's connections.")
+                    .font(k.ty.small)
+                    .color(k.c.text_muted)
+                    .wrap()
+                    .pb(4.0),
+            )
+            .child(section("Thera", "Connections out of Thera.", new_for(Hub::Thera, "new-for-thera")))
+            .child(section("Turnur", "Connections out of Turnur.", new_for(Hub::Turnur, "new-for-turnur"))),
+        SettingsTab::General => body
+            .child(section("Theme", "System follows Windows' light or dark mode.", theme))
+            .child(el().w_full().h(1.0).fill(k.c.border_muted).mt(6.0))
+            .child(heading("RESET"))
+            .child(section(
+                "Filters",
+                "Route target, security, ship size, New only and the hunting spots' security, on both pages.",
+                reset_control(Reset::Filters, "Reset filters", "reset-filters"),
+            ))
+            .child(section("Points of interest", &pois_hint, reset_control(Reset::Pois, "Reset points of interest", "reset-pois")))
+            .child(section("Everything", all_hint, reset_control(Reset::All, "Reset all", "reset-all")))
+            .child(
+                text(format!("Settings and points of interest are saved in {}", settings::path().display()))
+                    .font(k.ty.small)
+                    .color(k.c.text_faint)
+                    .truncate()
+                    .pt(8.0),
+            ),
+    };
     Dialog::new("settings", "Settings")
         .open(s.settings_open)
         .width(520.0)
@@ -1172,6 +1215,24 @@ fn settings_dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
         })
         .child(body)
         .build(k, layer);
+}
+
+/// The settings dialog's tabs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SettingsTab {
+    General = 0,
+    Notifications = 1,
+}
+
+impl SettingsTab {
+    const ALL: [SettingsTab; 2] = [SettingsTab::General, SettingsTab::Notifications];
+
+    fn label(self) -> &'static str {
+        match self {
+            SettingsTab::General => "General",
+            SettingsTab::Notifications => "Notifications",
+        }
+    }
 }
 
 /// The left nav: one row per hub, with its connection count and new connections, and the
@@ -1479,7 +1540,7 @@ fn connections(s: &State, k: &Kit) -> El {
         let k = &ck;
         let hunt = s.hunts.get(&sig.id);
         match column {
-            "state" if is_new(s, &sig.id) => Cell::el(Badge::new("NEW").variant(BadgeVariant::Accent).build(k)),
+            "state" if is_new(s, sig) => Cell::el(Badge::new("NEW").variant(BadgeVariant::Accent).build(k)),
             "system" => Cell::text(&sig.in_system_name),
             "route" => match (route_jumps(s, sig), s.target) {
                 (Some(n), Some(target)) => {
@@ -1731,6 +1792,7 @@ pub const SCENES: &[(&str, fn(&mut State))] =
         ("demo-tall", demo_tall),
         ("demo-null", demo_null),
         ("demo-settings", demo_settings),
+        ("demo-settings-notifications", demo_settings_notifications),
         ("demo-light", demo_light),
         ("demo-route", demo_route),
         ("demo-search", demo_search),
@@ -1762,6 +1824,13 @@ fn demo_settings(s: &mut State) {
     s.null = false;
     demo(s);
     s.settings_open = true;
+}
+
+/// The settings on their Notifications tab.
+fn demo_settings_notifications(s: &mut State) {
+    demo_settings(s);
+    s.settings_tab = SettingsTab::Notifications;
+    s.new_minutes.set(Hub::Turnur, 60);
 }
 
 /// A Thera page with points of interest near some exits, one's details open.
@@ -1911,7 +1980,8 @@ mod tests {
         list.push(extra);
         let now = s.now;
         merge(&mut s, list, now);
-        assert!(is_new(&s, "fresh"));
+        let fresh = s.all.iter().find(|x| x.id == "fresh").unwrap().clone();
+        assert!(is_new(&s, &fresh));
         assert_eq!(new_count(&s, None), 1);
         let list: Vec<_> = s.all.iter().filter(|x| x.id != "fresh").cloned().collect();
         merge(&mut s, list, now);
@@ -1922,6 +1992,24 @@ mod tests {
     fn new_counts_are_per_hub() {
         let s = loaded();
         assert_eq!(new_count(&s, Some(Hub::Thera)) + new_count(&s, Some(Hub::Turnur)), new_count(&s, None));
+    }
+
+    #[test]
+    fn a_connection_stays_new_for_its_hubs_chosen_time() {
+        let mut s = loaded();
+        let sig = s.all[0].clone();
+        let hub = sig.hub();
+        let other = if hub == Hub::Thera { Hub::Turnur } else { Hub::Thera };
+        s.first_seen.insert(sig.id.clone(), s.now - TimeDelta::minutes(20));
+        s.new_minutes.set(hub, 30);
+        s.new_minutes.set(other, 10);
+        assert!(is_new(&s, &sig), "its own hub's time counts");
+        s.new_minutes.set(hub, 15);
+        s.new_minutes.set(other, 120);
+        assert!(!is_new(&s, &sig), "the other hub's doesn't");
+        s.first_seen.insert(sig.id.clone(), s.now);
+        s.new_minutes.set(hub, 0);
+        assert!(!is_new(&s, &sig), "Off: never new, even just seen");
     }
 
     #[test]
@@ -1995,6 +2083,7 @@ mod tests {
             only_new: true,
             spot_security: SpotSecurity::Null.index(),
             theme: ThemeChoice::Dark,
+            new_minutes: NewMinutes { thera: 60, turnur: 15 },
             bottom_h: 420.0,
             nav_width: 220.0,
             nav_open: false,
