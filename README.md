@@ -14,7 +14,7 @@ where the ratters are before you jump.
 
 - **One page per hub** (Thera, Turnur) in a left nav, each keeping its own selection and sort.
 - **Live connections**: refreshed every minute from EVE-Scout. New ones are marked `NEW` for
-  30 minutes, counted in the nav and in the window title.
+  30 minutes (10 minutes to 2 hours, or Off, for each hub, in the settings' Notifications tab), counted in the nav, in the window title and, on Windows, in a red bubble on the taskbar button.
 - **Hunting spots**: for the selected exit, every system within 10 stargate jumps with NPC
   kills in the last hour, with its distance, jumps, ship and pod kills. Choose Null, Null + Low
   or All. The connections table shows each exit's best spot and the NPC kills in range, both

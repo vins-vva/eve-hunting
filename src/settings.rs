@@ -6,6 +6,8 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+use crate::api::Hub;
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -32,6 +34,8 @@ pub struct Settings {
     /// Per page, the connections' and the spots' sort: (column, descending).
     pub sorts: Vec<PageSorts>,
     pub theme: ThemeChoice,
+    /// How long a connection that just appeared stays new, per hub.
+    pub new_minutes: NewMinutes,
     /// The points of interest, in the order they were added.
     pub pois: Vec<Poi>,
 }
@@ -73,6 +77,59 @@ impl PoiKind {
 /// The points of interest a first launch starts with: Jita.
 pub fn default_pois() -> Vec<Poi> {
     vec![Poi { system: "Jita".into(), kind: Some(PoiKind::Trading), comment: String::new(), jumps: 10 }]
+}
+
+/// The choices for how long a new connection stays new, in minutes, as the settings list them.
+/// 0 is Off: the hub's connections are never marked new.
+pub const NEW_MINUTES: [u32; 6] = [0, 10, 15, 30, 60, 120];
+
+/// How long a connection that just appeared stays new, in minutes, for each hub (each one of
+/// `NEW_MINUTES`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NewMinutes {
+    pub thera: u32,
+    pub turnur: u32,
+}
+
+impl Default for NewMinutes {
+    fn default() -> Self {
+        NewMinutes { thera: 30, turnur: 30 }
+    }
+}
+
+impl NewMinutes {
+    pub fn get(&self, hub: Hub) -> u32 {
+        match hub {
+            Hub::Thera => self.thera,
+            Hub::Turnur => self.turnur,
+        }
+    }
+
+    pub fn set(&mut self, hub: Hub, minutes: u32) {
+        match hub {
+            Hub::Thera => self.thera = minutes,
+            Hub::Turnur => self.turnur = minutes,
+        }
+    }
+
+    /// Any value that isn't one of the choices back to its default.
+    pub fn checked(self) -> Self {
+        let d = NewMinutes::default();
+        let ok = |m: u32, d: u32| if NEW_MINUTES.contains(&m) { m } else { d };
+        NewMinutes { thera: ok(self.thera, d.thera), turnur: ok(self.turnur, d.turnur) }
+    }
+}
+
+/// "Off", "10 min", "1 h".
+pub fn new_minutes_label(minutes: u32) -> String {
+    if minutes == 0 {
+        "Off".into()
+    } else if minutes.is_multiple_of(60) {
+        format!("{} h", minutes / 60)
+    } else {
+        format!("{minutes} min")
+    }
 }
 
 /// The app's appearance: the system's, or always light or dark.
@@ -158,6 +215,7 @@ impl Default for Settings {
             nav_open: true,
             sorts: Vec::new(),
             theme: ThemeChoice::System,
+            new_minutes: NewMinutes::default(),
             pois: default_pois(),
         }
     }

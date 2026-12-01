@@ -13,6 +13,10 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 chrono = { version = "0.4", features = ["serde"] }
 
+[target.'cfg(windows)'.dependencies]
+# The new-connection count on the taskbar button (src/taskbar.rs). Rune already builds this version.
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_System_Com", "Win32_System_Threading", "Win32_UI_HiDpi", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+
 [build-dependencies]
 # Embeds assets/icon.ico in the Windows executable (build.rs).
 embed-resource = "3"

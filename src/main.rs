@@ -20,6 +20,7 @@
 mod api;
 mod hubs;
 mod settings;
+mod taskbar;
 mod universe;
 
 use std::sync::atomic::{AtomicBool, Ordering};
