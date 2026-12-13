@@ -45,8 +45,8 @@ fn toggle(s: &mut State, key: &str, from: u64, to: u64) {
     }
 }
 
-/// Whether a route card hangs from inside the POI card, which must then stay open.
-pub fn holds_poi_card(s: &State) -> bool {
+/// Whether a route card hangs from inside a POI or skyhooks card, which must then stay open.
+pub fn holds_card(s: &State) -> bool {
     s.route_hint.as_ref().is_some_and(|h| h.key.starts_with("route-card-"))
 }
 

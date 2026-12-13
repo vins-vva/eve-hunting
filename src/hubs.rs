@@ -24,10 +24,12 @@ use rune_kit::{
 
 mod poi;
 mod route_card;
+mod skyhook_page;
 
 use crate::api::{self, Hub, Signature, Space};
-use crate::settings::{self, NewMinutes, PageSorts, PoiKind, Settings, ThemeChoice, WindowPlace};
-use crate::universe::{self, Hunt, Spot, SpotSecurity, Stats};
+use crate::settings::{self, DetailTab, HubFilter, NewMinutes, PageSorts, PoiKind, Settings, SkyhookSettings, ThemeChoice, WindowPlace};
+use crate::skyhooks::{self, Raidable};
+use crate::universe::{self, Hunt, Reagent, Spot, SpotSecurity, Stats};
 
 /// Time between two EVE-Scout requests.
 const REFRESH_EVERY: Duration = Duration::from_secs(60);
@@ -35,6 +37,8 @@ const REFRESH_EVERY: Duration = Duration::from_secs(60);
 const STATS_EVERY: Duration = Duration::from_secs(600);
 /// After an ESI failure, retry sooner.
 const STATS_RETRY: Duration = Duration::from_secs(60);
+/// ESI caches the raidable skyhooks for five minutes.
+const SKYHOOKS_EVERY: Duration = Duration::from_secs(300);
 /// Displayed durations (remaining, age) are recomputed at this pace.
 const CLOCK_TICK: f64 = 20.0;
 /// Range of the hunting spot search, in stargate jumps.
@@ -59,6 +63,17 @@ const SIZES: [&str; 5] = ["Any", "Medium+", "Large+", "XL+", "Capital"];
 const HUBS: [Hub; 2] = [Hub::Thera, Hub::Turnur];
 /// The points of interest page's number in the settings, after the hubs.
 const POI_PAGE: usize = HUBS.len();
+/// The skyhooks page's number in the settings.
+const SKYHOOK_PAGE: usize = POI_PAGE + 1;
+
+/// The kind of page shown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum View {
+    /// The hub page `State::current`.
+    Hub,
+    Poi,
+    Skyhooks,
+}
 
 static THERA_ICON: Icon = Icon {
     name: "hub-thera",
@@ -94,6 +109,7 @@ fn hub_icon(hub: Hub) -> &'static Icon {
 enum Msg {
     Signatures(Result<Vec<Signature>, String>),
     Stats(Result<Stats, String>),
+    Skyhooks(Result<Vec<Raidable>, String>),
 }
 
 /// What one hub page keeps for itself.
@@ -135,10 +151,10 @@ pub struct State {
     /// Every connection received at the last refresh, both hubs.
     all: Vec<Signature>,
     pages: [Page; 2],
-    /// Index of the hub page shown, in `HUBS` (the last one, while `show_poi`).
+    /// Index of the hub page shown, in `HUBS` (the last one, while another page is shown).
     current: usize,
-    /// The points of interest page is shown.
-    show_poi: bool,
+    /// The kind of page shown.
+    view: View,
     nav: PaneState,
 
     // Route: a system searched for, and the gate jumps from every system to it
@@ -165,6 +181,8 @@ pub struct State {
     poi_sort: (String, SortDir),
     /// The connection whose POI details card is open (its pin was clicked).
     poi_hint: Option<String>,
+    /// The connection whose skyhooks card is open (its count was clicked).
+    sky_hint: Option<String>,
     /// The route card under a clicked number of jumps.
     route_hint: Option<route_card::RouteHint>,
 
@@ -183,6 +201,27 @@ pub struct State {
     spot_security: SpotSecurity,
     /// Per connection (id): active systems within range.
     hunts: HashMap<String, Hunt>,
+
+    // Raidable skyhooks
+    raidable: Vec<Raidable>,
+    raidable_at: Option<DateTime<Utc>>,
+    raidable_error: Option<String>,
+    skyhook_filter: SkyhookSettings,
+    /// Those within range of an exit, and how many each exit reaches.
+    reach: skyhooks::Reach,
+    /// The skyhooks page's rows (`reach.targets`, sorted), its table and its selection (planet id).
+    sky_rows: Vec<skyhooks::Target>,
+    sky_table: TableState,
+    sky_sort: (String, SortDir),
+    sky_selected: Option<u64>,
+    /// What the hub pages list for the selected connection: its hunting spots or its skyhooks.
+    detail: DetailTab,
+    /// The selected connection's skyhooks table: its state, sort and selection (planet id).
+    exit_sky_table: TableState,
+    exit_sky_sort: (String, SortDir),
+    exit_sky_selected: Option<u64>,
+    /// The skyhooks marked "Low amount" or "Done", by planet.
+    sky_marks: HashMap<u64, settings::SkyhookMark>,
 
     // Splitter between the connections and the hunting section
     bottom_h: f32,
@@ -255,6 +294,9 @@ pub fn init_with(saved: &Settings) -> State {
     let pois = poi::load(&saved.pois);
     let mut poi_table = TableState::new();
     poi_table.set_sort("jumps", SortDir::Ascending);
+    let mut sky_table = TableState::new();
+    let sky_sort = (saved.skyhook_sort.0.clone(), dir(saved.skyhook_sort.1));
+    sky_table.set_sort(sky_sort.0.clone(), sky_sort.1);
     let mut nav = PaneState::new(180.0).range(140.0, 320.0);
     nav.set_width(saved.nav_width);
     nav.set_open(saved.nav_open);
@@ -262,7 +304,11 @@ pub fn init_with(saved: &Settings) -> State {
         all: Vec::new(),
         pages,
         current: if saved.page < HUBS.len() { saved.page } else { 0 },
-        show_poi: saved.page == POI_PAGE,
+        view: match saved.page {
+            POI_PAGE => View::Poi,
+            SKYHOOK_PAGE => View::Skyhooks,
+            _ => View::Hub,
+        },
         poi_selected: pois.first().map(|p| p.id),
         pois,
         poi_dialog: None,
@@ -276,6 +322,7 @@ pub fn init_with(saved: &Settings) -> State {
         poi_table,
         poi_sort: ("jumps".into(), SortDir::Ascending),
         poi_hint: None,
+        sky_hint: None,
         route_hint: None,
         nav,
         search: SystemSearch::new(target.and_then(system_name).unwrap_or_default()),
@@ -292,6 +339,24 @@ pub fn init_with(saved: &Settings) -> State {
         stats_error: None,
         spot_security: SpotSecurity::from_index(saved.spot_security),
         hunts: HashMap::new(),
+        raidable: Vec::new(),
+        raidable_at: None,
+        raidable_error: None,
+        skyhook_filter: saved.skyhooks.checked(),
+        reach: skyhooks::Reach::default(),
+        sky_rows: Vec::new(),
+        sky_table,
+        sky_sort,
+        sky_selected: None,
+        detail: saved.detail,
+        exit_sky_table: {
+            let mut t = TableState::new();
+            t.set_sort("window", SortDir::Ascending);
+            t
+        },
+        exit_sky_sort: ("window".into(), SortDir::Ascending),
+        exit_sky_selected: None,
+        sky_marks: saved.skyhook_marks.iter().map(|n| (n.planet, n.clone())).collect(),
         bottom_h: if saved.bottom_h.is_finite() { saved.bottom_h } else { SPLIT_DEFAULT },
         split_area_h: None,
         poi_list_h: saved.poi_list_h.filter(|h| h.is_finite()),
@@ -337,6 +402,7 @@ pub fn setup(s: &mut State, wake: Waker) {
         .spawn(move || {
             let client = api::client();
             let mut stats_due = Instant::now();
+            let mut skyhooks_due = Instant::now();
             loop {
                 let sigs = api::fetch(&client);
                 inbox.lock().unwrap().push(Msg::Signatures(sigs));
@@ -345,6 +411,12 @@ pub fn setup(s: &mut State, wake: Waker) {
                     let stats = universe::fetch_stats(&client);
                     stats_due = Instant::now() + if stats.is_ok() { STATS_EVERY } else { STATS_RETRY };
                     inbox.lock().unwrap().push(Msg::Stats(stats));
+                    wake();
+                }
+                if Instant::now() >= skyhooks_due {
+                    let list = skyhooks::fetch(&client);
+                    skyhooks_due = Instant::now() + if list.is_ok() { SKYHOOKS_EVERY } else { STATS_RETRY };
+                    inbox.lock().unwrap().push(Msg::Skyhooks(list));
                     wake();
                 }
                 match rx.recv_timeout(REFRESH_EVERY) {
@@ -362,8 +434,14 @@ pub fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
     if t - s.last_tick >= CLOCK_TICK {
         s.last_tick = t;
         if !crate::HEADLESS.load(Ordering::Relaxed) {
+            let before = s.now;
             s.now = Utc::now();
             changed = true;
+            // A window that opens moves in the lists; one that closes leaves them.
+            let crossed = |at: DateTime<Utc>| before < at && at <= s.now;
+            if s.reach.targets.iter().any(|t| crossed(t.start) || t.end <= s.now) {
+                recompute_skyhooks(s);
+            }
         }
     }
     tx.wake_after(Duration::from_secs_f64(CLOCK_TICK));
@@ -389,6 +467,13 @@ pub fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
                 recompute_hunts(s);
             }
             Msg::Stats(Err(e)) => s.stats_error = Some(e),
+            Msg::Skyhooks(Ok(list)) => {
+                s.raidable = list;
+                s.raidable_at = Some(now);
+                s.raidable_error = None;
+                recompute_skyhooks(s);
+            }
+            Msg::Skyhooks(Err(e)) => s.raidable_error = Some(e),
         }
         changed = true;
     }
@@ -417,7 +502,11 @@ fn snapshot(s: &State) -> Settings {
     let desc = |d: SortDir| d == SortDir::Descending;
     Settings {
         window: s.window_place,
-        page: if s.show_poi { POI_PAGE } else { s.current },
+        page: match s.view {
+            View::Hub => s.current,
+            View::Poi => POI_PAGE,
+            View::Skyhooks => SKYHOOK_PAGE,
+        },
         target: target_name(s).unwrap_or_default().to_string(),
         high: s.high,
         low: s.low,
@@ -436,8 +525,12 @@ fn snapshot(s: &State) -> Settings {
             .map(|p| PageSorts { connections: (p.sort.0.clone(), desc(p.sort.1)), spots: (p.spot_sort.0.clone(), desc(p.spot_sort.1)) })
             .collect(),
         theme: s.theme,
+        detail: s.detail,
         new_minutes: s.new_minutes,
         pois: poi::save(&s.pois),
+        skyhooks: s.skyhook_filter,
+        skyhook_sort: (s.sky_sort.0.clone(), desc(s.sky_sort.1)),
+        skyhook_marks: skyhook_page::saved_marks(s),
     }
 }
 
@@ -508,7 +601,12 @@ fn reset_all(s: &mut State) {
     s.nav.set_open(fresh.nav.is_open());
     s.theme = fresh.theme;
     s.new_minutes = fresh.new_minutes;
-    apply(s);
+    s.detail = fresh.detail;
+    s.sky_marks.clear();
+    s.skyhook_filter = fresh.skyhook_filter;
+    s.sky_sort = fresh.sky_sort.clone();
+    s.sky_table.set_sort(fresh.sky_sort.0.clone(), fresh.sky_sort.1);
+    recompute_skyhooks(s);
 }
 
 /// Whether the settings are those of a first launch, the window's place and page aside.
@@ -565,7 +663,11 @@ pub fn on_close(s: &mut State, _: &mut Tx) {
 
 fn update_title(s: &State, tx: &mut Tx) {
     let n = new_count(s, None);
-    let page = if s.show_poi { "Points of interest" } else { hub_name(s.page().hub) };
+    let page = match s.view {
+        View::Hub => hub_name(s.page().hub),
+        View::Poi => "Points of interest",
+        View::Skyhooks => "Skyhooks",
+    };
     let title = if n > 0 { format!("{APP_NAME} — {page} ({n} new)") } else { format!("{APP_NAME} — {page}") };
     tx.set_title(&title);
     if !crate::HEADLESS.load(Ordering::Relaxed) {
@@ -577,6 +679,10 @@ fn update_title(s: &State, tx: &mut Tx) {
 pub fn on_key(s: &mut State, ev: &KeyEvent, _: &mut Tx) -> bool {
     if ev.key == Key::Escape && s.route_hint.is_some() {
         route_card::close(s);
+        return true;
+    }
+    if ev.key == Key::Escape && s.sky_hint.is_some() {
+        skyhook_page::close_hint(s);
         return true;
     }
     if ev.key == Key::Escape && s.poi_hint.is_some() {
@@ -606,6 +712,7 @@ fn merge(s: &mut State, list: Vec<Signature>, now: DateTime<Utc>) {
     s.last_update = Some(now);
     s.error = None;
     recompute_hunts(s);
+    recompute_skyhooks(s);
 }
 
 fn request_refresh(s: &mut State) {
@@ -616,14 +723,60 @@ fn request_refresh(s: &mut State) {
 }
 
 fn show_page(s: &mut State, i: usize, tx: &mut Tx) {
-    if s.current != i || s.show_poi {
+    if s.current != i || s.view != View::Hub {
         s.current = i;
-        s.show_poi = false;
-        poi::close_hint(s);
-        route_card::close(s);
-        s.flash = None;
-        update_title(s, tx);
+        show_view(s, View::Hub, tx);
     }
+}
+
+/// Shows the points of interest or the skyhooks page (or the hub page `current`).
+fn show_view(s: &mut State, view: View, tx: &mut Tx) {
+    s.view = view;
+    poi::close_hint(s);
+    skyhook_page::close_hint(s);
+    route_card::close(s);
+    s.flash = None;
+    update_title(s, tx);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Raidable skyhooks
+
+/// The skyhooks within range of an exit, from the last ESI list, the connections and the filter.
+fn recompute_skyhooks(s: &mut State) {
+    let f = s.skyhook_filter;
+    let hub = HUBS.into_iter().find(|&h| f.hubs != HubFilter::Both && f.hubs.allows(h));
+    let filter = skyhooks::Filter { magmatic: f.magmatic, superionic: f.superionic, jumps: f.jumps, hub };
+    s.reach = skyhooks::reach(universe::universe(), &s.raidable, &s.all, filter, s.now);
+    skyhook_page::refresh_rows(s);
+    // The hub pages sort by the skyhooks in reach too.
+    for i in 0..s.pages.len() {
+        if s.pages[i].sort.0 == "skyhooks" {
+            let dir = s.pages[i].sort.1;
+            sort(s, i, "skyhooks", dir);
+        }
+    }
+}
+
+/// The raidable skyhooks within range of the exit, closest first: those open now, and those
+/// opening within the settings' "opening soon" time.
+fn skyhooks_near<'a>(s: &'a State, sig: &Signature) -> Vec<&'a skyhooks::Near> {
+    let near = s.reach.per_exit.get(&sig.id).map(Vec::as_slice).unwrap_or(&[]);
+    let soon = TimeDelta::minutes(s.skyhook_filter.soon_minutes.into());
+    near.iter()
+        .filter(|n| match n.phase(s.now) {
+            skyhooks::Phase::Open => true,
+            skyhooks::Phase::Soon => s.skyhook_filter.soon_minutes > 0 && n.start - s.now <= soon,
+        })
+        .collect()
+}
+
+/// How many of the exit's skyhooks are open now, and how many open soon (0 when the settings
+/// don't count them).
+fn skyhook_counts(s: &State, sig: &Signature) -> (usize, usize) {
+    let near = skyhooks_near(s, sig);
+    let open = near.iter().filter(|n| n.is_open(s.now)).count();
+    (open, near.len() - open)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -955,6 +1108,7 @@ fn sort(s: &mut State, i: usize, col: &str, dir: SortDir) {
             "age" => b.created_at.cmp(&a.created_at),
             "best" => best(&a.id).cmp(&best(&b.id)),
             "npc_total" => total(&a.id).cmp(&total(&b.id)),
+            "skyhooks" => skyhook_counts(s, a).cmp(&skyhook_counts(s, b)),
             _ => std::cmp::Ordering::Equal,
         };
         dir.apply(o)
@@ -1051,7 +1205,11 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let k = Kit::neutral(s.theme.is_dark(cx.system_dark()));
     // The caption buttons follow the app's theme, not the system's.
     cx.caption_color(k.c.text_base);
-    let title = if s.show_poi { "Points of interest".to_string() } else { format!("{} connections", hub_name(s.page().hub)) };
+    let title = match s.view {
+        View::Hub => format!("{} connections", hub_name(s.page().hub)),
+        View::Poi => "Points of interest".to_string(),
+        View::Skyhooks => "Raidable skyhooks".to_string(),
+    };
     // The toolbar is the window's titlebar: it drags the window, and on Windows Rune draws the
     // minimize, maximize and close buttons over its trailing end, which the actions keep clear of.
     let caption = el().key("caption-space").w(cx.chrome_insets().trailing).h(1.0);
@@ -1060,7 +1218,11 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         .title(title)
         .trailing(toolbar_actions(s, &k))
         .trailing(caption);
-    let page = if s.show_poi { poi::page(s, &k) } else { hub_page(s, &k) };
+    let page = match s.view {
+        View::Hub => hub_page(s, &k),
+        View::Poi => poi::page(s, &k),
+        View::Skyhooks => skyhook_page::page(s, &k),
+    };
     let body = SplitView::new(page)
         .sidebar(&s.nav, |s: &mut State| &mut s.nav, nav(s, &k))
         .toolbar(toolbar)
@@ -1068,8 +1230,9 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         .reduced_motion(cx.is_reduced_motion())
         .build(&k);
     let mut layer = Vec::new();
-    if !s.show_poi {
+    if s.view == View::Hub {
         poi::exit_card(s, &k, &mut layer);
+        skyhook_page::exit_card(s, &k, &mut layer);
     }
     route_card::card(s, &k, &mut layer);
     poi::dialog(s, &k, &mut layer);
@@ -1163,10 +1326,11 @@ fn settings_dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
     let all_hint = if s.confirm_reset == Some(Reset::All) {
         "Reset everything, points of interest included? This can't be undone."
     } else {
-        "Filters, points of interest, sorts, splitter, nav, theme and new connections' time, as on a first launch. The window stays where it is."
+        "Filters, points of interest, sorts, splitter, nav, theme, new connections' time, skyhooks and their marks, as on a first launch. The window stays where it is."
     };
     let tabs = SegmentedControl::new(&SettingsTab::ALL.map(SettingsTab::label), Some(s.settings_tab as usize))
         .label("Settings tab")
+        .fit()
         .on_pick(|s: &mut State, i, _| {
             s.settings_tab = SettingsTab::ALL[i];
             s.confirm_reset = None;
@@ -1186,6 +1350,32 @@ fn settings_dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
             )
             .child(section("Thera", "Connections out of Thera.", new_for(Hub::Thera, "new-for-thera")))
             .child(section("Turnur", "Connections out of Turnur.", new_for(Hub::Turnur, "new-for-turnur"))),
+        SettingsTab::Skyhooks => body
+            .child(heading("RAIDABLE SKYHOOKS"))
+            .child(
+                text("The skyhooks ESI lists as raidable now or within two hours, on the Skyhooks page and in the connections' Skyhooks column. Lava planets give Magmatic Gas, ice planets Superionic Ice.")
+                    .font(k.ty.small)
+                    .color(k.c.text_muted)
+                    .wrap()
+                    .pb(4.0),
+            )
+            .child(section("Magmatic Gas", "Skyhooks above lava planets.", reagent_check(s, k, Reagent::Magmatic)))
+            .child(section("Superionic Ice", "Skyhooks above ice planets.", reagent_check(s, k, Reagent::Superionic)))
+            .child(section("Range", "Gate jumps from a Thera or Turnur exit.", skyhook_range(s, k)))
+            .child(
+                col()
+                    .w_full()
+                    .gap(2.0)
+                    .py(10.0)
+                    .child(text("Opening soon").font(k.ty.ui_medium).color(k.c.text_base))
+                    .child(
+                        text("The connections' Skyhooks column shows those open now, then in parentheses those opening within this time. ESI lists them about two hours ahead.")
+                            .font(k.ty.small)
+                            .color(k.c.text_muted)
+                            .wrap(),
+                    )
+                    .child(el().pt(8.0).child(skyhook_soon(s, k))),
+            ),
         SettingsTab::General => body
             .child(section("Theme", "System follows Windows' light or dark mode.", theme))
             .child(el().w_full().h(1.0).fill(k.c.border_muted).mt(6.0))
@@ -1217,20 +1407,71 @@ fn settings_dialog(s: &State, k: &Kit, layer: &mut Vec<El>) {
         .build(k, layer);
 }
 
+/// A reagent's checkbox in the settings' Skyhooks tab.
+fn reagent_check(s: &State, k: &Kit, r: Reagent) -> El {
+    let on = match r {
+        Reagent::Magmatic => s.skyhook_filter.magmatic,
+        Reagent::Superionic => s.skyhook_filter.superionic,
+    };
+    Checkbox::new(on)
+        .label(format!("Show {}", r.label()))
+        .on_toggle(move |s: &mut State| {
+            match r {
+                Reagent::Magmatic => s.skyhook_filter.magmatic ^= true,
+                Reagent::Superionic => s.skyhook_filter.superionic ^= true,
+            }
+            recompute_skyhooks(s);
+        })
+        .build(k)
+        .key(format!("skyhook-{}", r.planet_kind().to_lowercase()))
+}
+
+/// The skyhooks' range, in the settings' Skyhooks tab.
+fn skyhook_range(s: &State, k: &Kit) -> El {
+    let labels = settings::SKYHOOK_JUMPS.map(|n| format!("{n}"));
+    let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
+    SegmentedControl::new(&labels, settings::SKYHOOK_JUMPS.iter().position(|&n| n == s.skyhook_filter.jumps))
+        .label("Skyhooks within this many jumps of an exit")
+        .fit()
+        .on_pick(|s: &mut State, i, _| {
+            s.skyhook_filter.jumps = settings::SKYHOOK_JUMPS[i];
+            recompute_skyhooks(s);
+        })
+        .build(k)
+        .key("skyhook-range")
+}
+
+/// How soon a skyhook opening counts, in the settings' Skyhooks tab.
+fn skyhook_soon(s: &State, k: &Kit) -> El {
+    let labels = settings::SKYHOOK_SOON.map(settings::new_minutes_label);
+    let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
+    SegmentedControl::new(&labels, settings::SKYHOOK_SOON.iter().position(|&m| m == s.skyhook_filter.soon_minutes))
+        .label("Count the skyhooks opening within")
+        .fit()
+        .on_pick(|s: &mut State, i, _| {
+            s.skyhook_filter.soon_minutes = settings::SKYHOOK_SOON[i];
+            recompute_skyhooks(s);
+        })
+        .build(k)
+        .key("skyhook-soon")
+}
+
 /// The settings dialog's tabs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SettingsTab {
     General = 0,
     Notifications = 1,
+    Skyhooks = 2,
 }
 
 impl SettingsTab {
-    const ALL: [SettingsTab; 2] = [SettingsTab::General, SettingsTab::Notifications];
+    const ALL: [SettingsTab; 3] = [SettingsTab::General, SettingsTab::Notifications, SettingsTab::Skyhooks];
 
     fn label(self) -> &'static str {
         match self {
             SettingsTab::General => "General",
             SettingsTab::Notifications => "Notifications",
+            SettingsTab::Skyhooks => "Skyhooks",
         }
     }
 }
@@ -1251,7 +1492,7 @@ fn nav(s: &State, k: &Kit) -> El {
             let mut r = SidebarRow::new(hub_name(hub))
                 .icon(hub_icon(hub))
                 .height(32.0)
-                .selected(!s.show_poi && s.current == i)
+                .selected(s.view == View::Hub && s.current == i)
                 .on_select(move |s: &mut State, tx| show_page(s, i, tx));
             match new_count(s, Some(hub)) {
                 0 => r = r.detail(count.to_string()),
@@ -1263,23 +1504,19 @@ fn nav(s: &State, k: &Kit) -> El {
             SidebarRow::new("Points of interest")
                 .icon(&POI_ICON)
                 .height(32.0)
-                .selected(s.show_poi)
+                .selected(s.view == View::Poi)
                 .detail(s.pois.len().to_string())
-                .on_select(|s: &mut State, tx| {
-                    route_card::close(s);
-                    s.show_poi = true;
-                    s.flash = None;
-                    update_title(s, tx);
-                })
+                .on_select(|s: &mut State, tx| show_view(s, View::Poi, tx))
                 .build(k)
                 .key("nav-poi"),
         )
+        .child(skyhook_page::nav_row(s, k))
         .build(k)
 }
 
 fn toolbar_actions(s: &State, k: &Kit) -> El {
     let mut bar = row().gap(6.0).center_y();
-    if !s.show_poi && new_count(s, Some(s.page().hub)) > 0 {
+    if s.view == View::Hub && new_count(s, Some(s.page().hub)) > 0 {
         bar = bar.child(
             Button::new("Mark all as seen")
                 .variant(ButtonVariant::Ghost)
@@ -1323,7 +1560,10 @@ fn hub_page(s: &State, k: &Kit) -> El {
         .gap(6.0)
         .child(details(s, k))
         .child(spots_header(s, k))
-        .child(frame(format!("spots-{hub}"), spots(s, k)).grow(1.0));
+        .child(match s.detail {
+            DetailTab::Spots => frame(format!("spots-{hub}"), spots(s, k)).grow(1.0),
+            DetailTab::Skyhooks => frame(format!("exit-skyhooks-{hub}"), skyhook_page::exit_table(s, k)).grow(1.0),
+        });
     // The splitter divides this area between the connections and the hunting section.
     let split = col()
         .key("split")
@@ -1533,7 +1773,8 @@ fn connections(s: &State, k: &Kit) -> El {
     .column(TableColumn::new("type", "Type").width(58.0).sortable())
     .column(TableColumn::new("remaining", "Remaining").width(94.0).align(Align::End).sortable())
     .column(TableColumn::new("age", "Age").width(72.0).align(Align::End).sortable())
-    .column(TableColumn::new("best", format!("Best spot ≤{HUNT_RANGE} jumps")).flex(1.8).min(160.0).sortable())
+    .column(TableColumn::new("best", format!("Best spot ≤{HUNT_RANGE} jumps")).flex(1.8).min(120.0).sortable())
+    .column(TableColumn::new("skyhooks", "Skyhooks").width(94.0).align(Align::End).sortable())
     .column(TableColumn::new("npc_total", format!("NPC ≤{HUNT_RANGE}")).width(82.0).align(Align::End).sortable())
     .cell(move |s: &State, i, column| {
         let sig = &s.page().rows[i];
@@ -1578,6 +1819,8 @@ fn connections(s: &State, k: &Kit) -> El {
                 Some(h) if sig.space() != Space::Wormhole => Cell::text(h.total_npc.to_string()).mono(),
                 _ => Cell::text(""),
             },
+            "skyhooks" if sig.space() == Space::Wormhole || s.raidable_at.is_none() => Cell::text(""),
+            "skyhooks" => skyhook_page::exit_cell(s, k, sig).map_or_else(|| Cell::text("0").mono().muted(), Cell::el),
             _ => Cell::text(""),
         }
     })
@@ -1671,11 +1914,24 @@ fn details(s: &State, k: &Kit) -> El {
     bar.child(system_actions(k, &sig.in_system_name, &sig.in_region_name, sig.in_system_id, sig.space()))
 }
 
+/// The header over the selected connection's list: hunting spots or skyhooks, which it switches.
 fn spots_header(s: &State, k: &Kit) -> El {
+    let tabs = SegmentedControl::new(&DetailTab::ALL.map(DetailTab::label), Some(s.detail.index()))
+        .label("List for the selected connection")
+        .fit()
+        .on_pick(|s: &mut State, i, _| {
+            s.detail = DetailTab::ALL[i];
+            route_card::close(s);
+        })
+        .build(k)
+        .key("detail-tabs");
+    if s.detail == DetailTab::Skyhooks {
+        return skyhook_page::exit_header(s, k, tabs);
+    }
     let sig = selected_signature(s);
     let title = match sig {
-        Some(sig) => format!("Hunting spots ≤{HUNT_RANGE} jumps from {}", sig.in_system_name),
-        None => format!("Hunting spots ≤{HUNT_RANGE} jumps"),
+        Some(sig) => format!("≤{HUNT_RANGE} jumps from {}", sig.in_system_name),
+        None => format!("≤{HUNT_RANGE} jumps"),
     };
     let info = match (sig, sig.and_then(|x| s.hunts.get(&x.id))) {
         (None, _) => String::new(),
@@ -1705,6 +1961,7 @@ fn spots_header(s: &State, k: &Kit) -> El {
         .min_h(32.0)
         .center_y()
         .gap(12.0)
+        .child(tabs)
         .child(text(title).font(k.ty.body_medium).color(k.c.text_base))
         .child(text(info).font(k.ty.text_small).color(k.c.text_muted).truncate().min_w(0.0).shrink())
         .child(el().grow(1.0))
@@ -1802,7 +2059,63 @@ pub const SCENES: &[(&str, fn(&mut State))] =
         ("demo-settings-confirm", demo_settings_confirm),
         ("demo-poi-add", demo_poi_add),
         ("demo-poi-edit", demo_poi_edit),
+        ("demo-skyhooks", demo_skyhooks),
+        ("demo-settings-skyhooks", demo_settings_skyhooks),
+        ("demo-skyhook-hint", demo_skyhook_hint),
+        ("demo-exit-skyhooks", demo_exit_skyhooks),
+        ("demo-skyhook-marks", demo_skyhook_marks),
     ];
+
+/// The skyhooks page, the fixture's windows moved so some are open and others soon.
+fn demo_skyhooks(s: &mut State) {
+    demo(s);
+    s.view = View::Skyhooks;
+    if let Some(r) = s.sky_rows.iter().find(|t| t.is_open(s.now)) {
+        let id = r.planet_id;
+        s.sky_table.select(format!("sky-{id}"));
+        s.sky_selected = Some(id);
+    }
+}
+
+/// A Thera page with the skyhooks card of the exit reaching the most open.
+fn demo_skyhook_hint(s: &mut State) {
+    demo(s);
+    s.sky_hint = s.pages[0].rows.iter().max_by_key(|r| skyhook_counts(s, r)).map(|r| r.id.clone());
+}
+
+/// A Thera page listing the skyhooks of the exit reaching the most.
+fn demo_exit_skyhooks(s: &mut State) {
+    demo(s);
+    s.detail = DetailTab::Skyhooks;
+    if let Some(id) = s.pages[0].rows.iter().max_by_key(|r| skyhook_counts(s, r)).map(|r| r.id.clone()) {
+        s.pages[0].table.select(id.clone());
+        s.current = 0;
+        select_connection(s, &id);
+    }
+}
+
+/// The skyhooks page with a few marked "Low amount" or "Done".
+fn demo_skyhook_marks(s: &mut State) {
+    use skyhook_page::{Mark, toggle_mark};
+    demo_skyhooks(s);
+    let rows: Vec<(u64, String)> = s.sky_rows.iter().map(|t| (t.planet_id, t.exit.clone())).take(3).collect();
+    for (i, (id, exit)) in rows.iter().enumerate() {
+        if i != 1 {
+            toggle_mark(s, *id, Mark::Done, exit);
+        }
+        if i != 0 {
+            toggle_mark(s, *id, Mark::Low, exit);
+        }
+    }
+}
+
+/// The settings on their Skyhooks tab, Superionic Ice left out.
+fn demo_settings_skyhooks(s: &mut State) {
+    demo_settings(s);
+    s.settings_tab = SettingsTab::Skyhooks;
+    s.skyhook_filter.superionic = false;
+    recompute_skyhooks(s);
+}
 
 /// A route target chosen: the jumps column, every page sorted by it.
 fn demo_route(s: &mut State) {
@@ -1836,7 +2149,7 @@ fn demo_settings_notifications(s: &mut State) {
 /// A Thera page with points of interest near some exits, one's details open.
 fn demo_poi_hint(s: &mut State) {
     demo_poi(s);
-    s.show_poi = false;
+    s.view = View::Hub;
     s.poi_hint = s.pages[0].rows.iter().find(|r| !poi::near_exit(s, r).is_empty()).map(|r| r.id.clone());
 }
 
@@ -1875,6 +2188,18 @@ fn demo(s: &mut State) {
     s.stats = universe::parse_stats(include_str!("../fixtures/system_kills.json"), include_str!("../fixtures/system_jumps.json")).ok();
     s.stats_at = Some(now - TimeDelta::minutes(4));
     recompute_hunts(s);
+    // The skyhooks' windows, moved so the earliest opened 70 minutes before the scene's now.
+    let mut raidable = skyhooks::parse(include_str!("../fixtures/skyhooks_raidable.json")).unwrap_or_default();
+    if let Some(first) = raidable.iter().map(|r| r.start).min() {
+        let shift = now - TimeDelta::minutes(70) - first;
+        for r in &mut raidable {
+            r.start += shift;
+            r.end += shift;
+        }
+    }
+    s.raidable = raidable;
+    s.raidable_at = Some(now - TimeDelta::minutes(2));
+    recompute_skyhooks(s);
     // On every page, select the connection with the best spot.
     for i in 0..s.pages.len() {
         let page = &s.pages[i];
@@ -1895,7 +2220,7 @@ fn demo(s: &mut State) {
 /// The points of interest page, with an enemy staging added.
 fn demo_poi(s: &mut State) {
     demo(s);
-    s.show_poi = true;
+    s.view = View::Poi;
     if let Some(id) = universe::universe().find("Amarr") {
         s.pois.push(poi::PoiEntry::new(id, Some(PoiKind::EnemyStaging), "Their home, undock camps", 6));
     }
@@ -2205,7 +2530,7 @@ mod tests {
         let mut s = loaded();
         let place = Some(WindowPlace { x: 10, y: 20, width: 1400, height: 900, maximized: false });
         s.window_place = place;
-        s.show_poi = true;
+        s.view = View::Poi;
         search_pick(&mut s, Field::Route, universe::universe().find("Amarr").unwrap());
         s.pois.push(poi::PoiEntry::new(universe::universe().find("Amarr").unwrap(), None, "", 5));
         s.theme = ThemeChoice::Dark;

@@ -20,6 +20,7 @@
 mod api;
 mod hubs;
 mod settings;
+mod skyhooks;
 mod taskbar;
 mod universe;
 
