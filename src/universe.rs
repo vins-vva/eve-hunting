@@ -37,15 +37,63 @@ pub fn display_sec(sec: f32) -> f32 {
     if sec > 0.0 && sec < 0.05 { 0.1 } else { (sec * 10.0).round() / 10.0 }
 }
 
+/// What an Orbital Skyhook harvests above a planet: lava planets give Magmatic Gas, ice planets
+/// Superionic Ice.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Reagent {
+    Magmatic,
+    Superionic,
+}
+
+impl Reagent {
+    pub fn from_type_id(id: u64) -> Option<Reagent> {
+        match id {
+            81143 => Some(Reagent::Magmatic),
+            81144 => Some(Reagent::Superionic),
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Reagent::Magmatic => "Magmatic Gas",
+            Reagent::Superionic => "Superionic Ice",
+        }
+    }
+
+    /// The planet type that gives it.
+    pub fn planet_kind(self) -> &'static str {
+        match self {
+            Reagent::Magmatic => "Lava",
+            Reagent::Superionic => "Ice",
+        }
+    }
+}
+
+/// A planet whose skyhook harvests a reagent (from the SDE's `planetResources`).
+#[derive(Clone, Debug)]
+pub struct Planet {
+    pub system: u64,
+    /// Its place around the sun: 4 for "Tanoo IV".
+    pub index: u32,
+    pub reagent: Reagent,
+    /// Reagent harvested per hour, split between the skyhook's secure and surplus bays.
+    pub per_hour: u32,
+    /// What the raidable (surplus) bay holds at most.
+    pub surplus_capacity: u32,
+}
+
 pub struct Universe {
     systems: HashMap<u64, System>,
     gates: HashMap<u64, Vec<u64>>,
+    planets: HashMap<u64, Planet>,
 }
 
 impl Universe {
     pub fn parse(src: &str) -> Universe {
         let mut systems = HashMap::new();
         let mut gates: HashMap<u64, Vec<u64>> = HashMap::new();
+        let mut planets = HashMap::new();
         for line in src.lines() {
             let f: Vec<&str> = line.split('\t').collect();
             match f.as_slice() {
@@ -60,14 +108,33 @@ impl Universe {
                         gates.entry(b).or_default().push(a);
                     }
                 }
+                ["P", id, system, index, reagent, per_hour, surplus] => {
+                    let reagent = reagent.parse().ok().and_then(Reagent::from_type_id);
+                    if let (Ok(id), Ok(system), Ok(index), Some(reagent), Ok(per_hour), Ok(surplus_capacity)) =
+                        (id.parse(), system.parse(), index.parse(), reagent, per_hour.parse(), surplus.parse())
+                    {
+                        planets.insert(id, Planet { system, index, reagent, per_hour, surplus_capacity });
+                    }
+                }
                 _ => {}
             }
         }
-        Universe { systems, gates }
+        Universe { systems, gates, planets }
     }
 
     pub fn system(&self, id: u64) -> Option<&System> {
         self.systems.get(&id)
+    }
+
+    /// A planet whose skyhook harvests a reagent.
+    pub fn planet(&self, id: u64) -> Option<&Planet> {
+        self.planets.get(&id)
+    }
+
+    /// A planet's name as the game shows it: its system's, then its place in Roman numerals.
+    pub fn planet_name(&self, id: u64) -> Option<String> {
+        let p = self.planet(id)?;
+        Some(format!("{} {}", self.system(p.system)?.name, roman(p.index)))
     }
 
     /// Every system within `max` gate jumps of `from` (itself included at distance 0).
@@ -151,6 +218,19 @@ impl Universe {
         found.sort();
         found.into_iter().take(limit).map(|x| x.3).collect()
     }
+}
+
+/// 1 → I, 4 → IV, 12 → XII.
+pub fn roman(mut n: u32) -> String {
+    const DIGITS: [(u32, &str); 6] = [(40, "XL"), (10, "X"), (9, "IX"), (5, "V"), (4, "IV"), (1, "I")];
+    let mut out = String::new();
+    for (value, digits) in DIGITS {
+        while n >= value {
+            out.push_str(digits);
+            n -= value;
+        }
+    }
+    out
 }
 
 /// The map built into the binary, parsed on first use.
@@ -367,6 +447,25 @@ mod tests {
         let far = u.within(30000142, 10);
         assert!(far.iter().all(|&(_, d)| d <= 10));
         assert!(far.len() > u.within(30000142, 5).len());
+    }
+
+    #[test]
+    fn skyhook_planets_carry_their_reagent_and_output() {
+        let u = universe();
+        let lava = u.planets.values().filter(|p| p.reagent == Reagent::Magmatic).count();
+        let ice = u.planets.values().filter(|p| p.reagent == Reagent::Superionic).count();
+        assert!(lava > 1000 && ice > 500, "{lava} lava, {ice} ice planets");
+        assert!(u.planets.values().all(|p| p.per_hour > 0 && p.surplus_capacity > 0 && u.system(p.system).is_some()));
+        // A planet of the SDE: Superionic Ice above an ice planet, 41 units an hour.
+        let p = u.planet(40013231).unwrap();
+        assert_eq!((p.reagent, p.per_hour), (Reagent::Superionic, 41));
+        assert!(u.planet_name(40013231).unwrap().ends_with(&format!(" {}", roman(p.index))));
+    }
+
+    #[test]
+    fn roman_numerals() {
+        let r: Vec<String> = [1, 3, 4, 5, 9, 12, 14, 19, 24, 40, 49].into_iter().map(roman).collect();
+        assert_eq!(r, ["I", "III", "IV", "V", "IX", "XII", "XIV", "XIX", "XXIV", "XL", "XLIX"]);
     }
 
     #[test]

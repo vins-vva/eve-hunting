@@ -237,13 +237,14 @@ fn toggle_hint(s: &mut State, id: &str) {
         close_hint(s);
     } else {
         close_hint(s);
+        skyhook_page::close_hint(s);
         s.poi_hint = Some(id.to_string());
     }
 }
 
 /// Closes the card: its ✕, its pin, Esc, a click elsewhere.
 pub fn close_hint(s: &mut State) {
-    if route_card::holds_poi_card(s) {
+    if s.poi_hint.is_some() && route_card::holds_card(s) {
         route_card::close(s);
     }
     s.poi_hint = None;

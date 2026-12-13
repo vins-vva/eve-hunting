@@ -4,6 +4,7 @@
 
 use std::path::PathBuf;
 
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::api::Hub;
@@ -12,7 +13,7 @@ use crate::api::Hub;
 #[serde(default)]
 pub struct Settings {
     pub window: Option<WindowPlace>,
-    /// Index of the page shown (0 Thera, 1 Turnur, 2 Points of interest).
+    /// Index of the page shown (0 Thera, 1 Turnur, 2 Points of interest, 3 Skyhooks).
     pub page: usize,
     /// The system a route is measured to (its name), or empty.
     pub target: String,
@@ -34,10 +35,128 @@ pub struct Settings {
     /// Per page, the connections' and the spots' sort: (column, descending).
     pub sorts: Vec<PageSorts>,
     pub theme: ThemeChoice,
+    /// What the hub pages show for the selected connection: its hunting spots or its skyhooks.
+    pub detail: DetailTab,
     /// How long a connection that just appeared stays new, per hub.
     pub new_minutes: NewMinutes,
     /// The points of interest, in the order they were added.
     pub pois: Vec<Poi>,
+    /// Which raidable skyhooks are listed.
+    pub skyhooks: SkyhookSettings,
+    /// The skyhooks page's sort: (column, descending).
+    pub skyhook_sort: (String, bool),
+    /// The skyhooks marked "Low amount" or "Done", by planet, while their wormhole is up.
+    pub skyhook_marks: Vec<SkyhookMark>,
+}
+
+/// A skyhook marked "Low amount" or "Done" through a wormhole: the marks last as long as it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SkyhookMark {
+    pub planet: u64,
+    /// The wormhole (EVE-Scout signature id) the skyhook was marked through.
+    pub wormhole: String,
+    /// When that wormhole expires at the latest.
+    pub expires: DateTime<Utc>,
+    #[serde(default)]
+    pub low: bool,
+    #[serde(default)]
+    pub done: bool,
+}
+
+/// Which raidable skyhooks are listed: the reagents, and how many gate jumps from an exit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SkyhookSettings {
+    pub magmatic: bool,
+    pub superionic: bool,
+    pub jumps: u32,
+    /// The connections' Skyhooks column also counts, in parentheses, those opening within this
+    /// many minutes (one of `SKYHOOK_SOON`; 0 for none).
+    pub soon_minutes: u32,
+    /// The exits the skyhooks page measures from.
+    pub hubs: HubFilter,
+}
+
+/// What the hub pages list for the selected connection.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DetailTab {
+    #[default]
+    Spots,
+    Skyhooks,
+}
+
+impl DetailTab {
+    /// In the order the UI lists them.
+    pub const ALL: [DetailTab; 2] = [DetailTab::Spots, DetailTab::Skyhooks];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            DetailTab::Spots => "Hunting spots",
+            DetailTab::Skyhooks => "Skyhooks",
+        }
+    }
+
+    pub fn index(self) -> usize {
+        self as usize
+    }
+}
+
+/// The choices for "opening soon", in minutes, as the settings list them. 0 is Off.
+pub const SKYHOOK_SOON: [u32; 6] = [0, 30, 60, 120, 240, 480];
+
+/// Which hub's exits count: Thera's, Turnur's or both.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HubFilter {
+    #[default]
+    Both,
+    Thera,
+    Turnur,
+}
+
+impl HubFilter {
+    /// In the order the UI lists them.
+    pub const ALL: [HubFilter; 3] = [HubFilter::Thera, HubFilter::Turnur, HubFilter::Both];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            HubFilter::Both => "Both",
+            HubFilter::Thera => "Thera",
+            HubFilter::Turnur => "Turnur",
+        }
+    }
+
+    pub fn allows(self, hub: Hub) -> bool {
+        match self {
+            HubFilter::Both => true,
+            HubFilter::Thera => hub == Hub::Thera,
+            HubFilter::Turnur => hub == Hub::Turnur,
+        }
+    }
+
+    pub fn index(self) -> usize {
+        Self::ALL.iter().position(|&x| x == self).unwrap_or(0)
+    }
+}
+
+/// The choices for the skyhooks' range, in gate jumps from an exit.
+pub const SKYHOOK_JUMPS: [u32; 4] = [5, 10, 15, 20];
+
+impl Default for SkyhookSettings {
+    fn default() -> Self {
+        SkyhookSettings { magmatic: true, superionic: true, jumps: 10, soon_minutes: 120, hubs: HubFilter::Both }
+    }
+}
+
+impl SkyhookSettings {
+    /// A range that isn't one of the choices back to its default.
+    pub fn checked(self) -> Self {
+        let d = SkyhookSettings::default();
+        let jumps = if SKYHOOK_JUMPS.contains(&self.jumps) { self.jumps } else { d.jumps };
+        let soon_minutes = if SKYHOOK_SOON.contains(&self.soon_minutes) { self.soon_minutes } else { d.soon_minutes };
+        SkyhookSettings { jumps, soon_minutes, ..self }
+    }
 }
 
 /// A system worth watching: the connections within `jumps` gate jumps of it are listed.
@@ -215,8 +334,12 @@ impl Default for Settings {
             nav_open: true,
             sorts: Vec::new(),
             theme: ThemeChoice::System,
+            detail: DetailTab::Spots,
             new_minutes: NewMinutes::default(),
             pois: default_pois(),
+            skyhooks: SkyhookSettings::default(),
+            skyhook_sort: ("window".into(), false),
+            skyhook_marks: Vec::new(),
         }
     }
 }
@@ -287,6 +410,28 @@ mod tests {
         let json = serde_json::to_string(&poi).unwrap();
         assert!(json.contains(r#""kind":"enemy-staging""#) && json.contains(r#""comment":"Goons""#), "{json}");
         assert_eq!(serde_json::from_str::<Poi>(&json).unwrap(), poi);
+    }
+
+    #[test]
+    fn skyhook_settings_default_to_both_reagents_within_ten_jumps() {
+        let s: Settings = serde_json::from_str(r#"{"skyhooks": {"superionic": false}}"#).unwrap();
+        assert_eq!(s.skyhooks, SkyhookSettings { superionic: false, ..SkyhookSettings::default() });
+        assert_eq!((s.skyhooks.soon_minutes, s.skyhooks.hubs), (120, HubFilter::Both));
+        let s: Settings = serde_json::from_str(r#"{"skyhooks": {"soon_minutes": 45, "hubs": "turnur"}}"#).unwrap();
+        assert_eq!(s.skyhooks.checked().soon_minutes, 120, "not a choice: back to 2 h");
+        assert_eq!(s.skyhooks.hubs, HubFilter::Turnur);
+        assert!(HubFilter::Turnur.allows(Hub::Turnur) && !HubFilter::Turnur.allows(Hub::Thera) && HubFilter::Both.allows(Hub::Thera));
+        assert_eq!(SkyhookSettings { jumps: 7, ..SkyhookSettings::default() }.checked().jumps, 10);
+        assert_eq!(SkyhookSettings { jumps: 20, ..SkyhookSettings::default() }.checked().jumps, 20);
+    }
+
+    #[test]
+    fn skyhook_marks_round_trip() {
+        let expires: DateTime<Utc> = "2026-12-13T12:00:00Z".parse().unwrap();
+        let m = SkyhookMark { planet: 40013312, wormhole: "abc".into(), expires, low: false, done: true };
+        let s = Settings { skyhook_marks: vec![m.clone()], ..Settings::default() };
+        let json = serde_json::to_string(&s).unwrap();
+        assert_eq!(serde_json::from_str::<Settings>(&json).unwrap().skyhook_marks, vec![m]);
     }
 
     #[test]

@@ -32,6 +32,24 @@ where the ratters are before you jump.
   point of interest (red for an enemy staging, green for trading, blue for other, with how many
   when several); click it for each one's type, jumps and comment. A click elsewhere, Esc or the
   card's ✕ closes it.
+- **Raidable skyhooks**: a fourth page lists the Orbital Skyhooks whose surplus bay ESI says can
+  be stolen from now or within two hours, within 10 jumps of a Thera or Turnur exit (5 to 20 in
+  the settings' Skyhooks tab). Each shows its window (*closes in 52m*, *opens in 1h 18m*), its
+  planet, its reagent (Magmatic Gas above lava planets, Superionic Ice above ice planets, either
+  or both in the settings), the units it harvests per hour and what its surplus bay holds at most,
+  and the closest exit with the gate jumps from it; Thera, Turnur or Both picks the exits it
+  measures from. On the Thera and Turnur pages, a **Skyhooks**
+  column counts the raidable skyhooks within range of each exit: those open now, then in
+  parentheses those opening soon (within 30 min to 8 h, 2 h by default, or Off, in the settings;
+  ESI lists skyhooks about two hours ahead). Click it for a
+  card listing each one with its reagent, units per hour, window and jumps.
+  Under the connections, the **Hunting spots / Skyhooks** switch lists either the selected
+  exit's hunting spots or its raidable skyhooks (window, planet, reagent, units per hour, jumps).
+- **Skyhook marks**: tick **Low amount** or **Done** in a skyhook's row (on the Skyhooks page or
+  under a selected connection). The marks last as long as the wormhole the skyhook is reached
+  through; when it collapses or expires, they go. Done skyhooks are greyed out, and the marks
+  show in the Skyhooks column's card too. Marked rows are tinted: orange for Low amount, green
+  for Done.
 - **Routes**: click any number of jumps (the route column, the spots' distance, the points of
   interest's jumps and their card) for the gate route behind it: each system with its
   security, and the region where it changes. A click elsewhere or Esc closes it.
@@ -48,6 +66,10 @@ where the ratters are before you jump.
 
 ![A POI pin's card: the points of interest within reach of Aurohunen](shots/poi-hint-dark.png)
 
+![Raidable skyhooks within 10 jumps of an exit, the open ones first, a few marked Low amount or Done](shots/skyhooks-dark.png)
+
+![The skyhooks within range of the selected exit](shots/exit-skyhooks-dark.png)
+
 ![The light theme](shots/thera-light.png)
 
 ![The settings dialog](shots/settings-dark.png)
@@ -57,8 +79,10 @@ where the ratters are before you jump.
 | Data | Source | Refresh |
 |---|---|---|
 | Thera and Turnur connections | EVE-Scout public API, `api.eve-scout.com/v2/public/signatures` | every 60 s, or **Refresh** |
+| Raidable skyhooks and their windows | CCP's ESI, `skyhooks/raidable` (public, no token) | every 5 min, ESI's cache |
 | NPC, ship and pod kills, jumps (last hour) | CCP's ESI, `universe/system_kills` and `universe/system_jumps` (the numbers Dotlan shows) | every 10 min; ESI regenerates them hourly |
 | Stargate map (k-space systems and gates) | CCP's static data via [Fuzzwork](https://www.fuzzwork.co.uk/dump/), built into the binary as `data/universe.tsv` | when you regenerate it |
+| Skyhook planets: reagent, units per hour, surplus bay capacity | CCP's [JSONL static data](https://developers.eveonline.com/static-data) (`planetResources`, `mapPlanets`), in the same file | when you regenerate it |
 
 No account or API key is needed; everything used is public.
 
@@ -103,9 +127,12 @@ cargo run -- --snap shots/thera-dark.png --scene demo --theme dark --size 1360x8
 Scenes: `demo`, `demo-turnur`, `demo-tall` (splitter dragged), `demo-null` (null-sec spots),
 `demo-settings` (dialog open), `demo-light` (light theme forced), `demo-route` (routing to
 Amarr), `demo-search` (system suggestions open), `demo-poi` (points of interest), `demo-poi-hint` (a POI pin's card), `demo-poi-tall` (its splitter dragged), `demo-settings-confirm` (a reset to confirm),
-`demo-poi-add` and `demo-poi-edit` (its dialog).
+`demo-poi-add` and `demo-poi-edit` (its dialog), `demo-skyhooks` (raidable skyhooks),
+`demo-skyhook-hint` (an exit's skyhooks card), `demo-exit-skyhooks` (an exit's skyhooks listed), `demo-skyhook-marks` (skyhooks
+marked Low amount or Done) and `demo-settings-skyhooks` (their settings).
 
-To regenerate the stargate map after CCP adds systems:
+To regenerate the stargate map and the skyhook planets after CCP changes them (it downloads
+CCP's static data, about 100 MB):
 
 ```sh
 python scripts/update_universe.py
@@ -125,10 +152,12 @@ cargo run --example make_icon
 | `src/main.rs` | Window setup, settings loading, titlebar |
 | `src/hubs.rs` | The hub pages: state, refresh thread, filters, route search, hunting spots, view |
 | `src/hubs/poi.rs` | The points of interest page |
+| `src/hubs/skyhook_page.rs` | The raidable skyhooks page |
+| `src/skyhooks.rs` | ESI's raidable skyhooks, and the closest exit to each |
 | `src/api.rs` | EVE-Scout client |
 | `src/universe.rs` | Stargate map (system search, routes), ESI hourly stats, hunting spot search |
 | `src/settings.rs` | Settings saved between runs |
-| `data/universe.tsv` | K-space systems and gates, generated by `scripts/update_universe.py` |
+| `data/universe.tsv` | K-space systems, gates and skyhook planets, generated by `scripts/update_universe.py` |
 | `fixtures/` | Saved API responses for tests and headless scenes |
 | `assets/` | The app icon (`icon.svg`, the `icon.ico` made from it) and its Windows resource file |
 | `build.rs` | Embeds the icon in the Windows executable |
