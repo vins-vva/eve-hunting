@@ -60,9 +60,15 @@ fn main() {
         on_key: Some(hubs::on_key),
         ..AppSpec::new(hubs::APP_NAME, (1360.0, 880.0), hubs::init, hubs::view)
     };
-    rune::App::new(spec)
+    let mut app = rune::App::new(spec).titlebar(rune::Titlebar::new(hubs::TITLEBAR_HEIGHT));
+    // The watchlist's own window, hidden until the nav opens it. The main window keeps the list
+    // and sends it what to draw; it sends back what is removed.
+    let watch = rune::WindowSpec::new("watchlist", hubs::watchlist::spec())
         .titlebar(rune::Titlebar::new(hubs::TITLEBAR_HEIGHT))
-        .init(move || hubs::init_with(&saved))
+        .options(WindowOptions { visible: false, ..WindowOptions::default() })
+        .state(hubs::watchlist::WatchState::new(Some(app.handle())));
+    let (watch_app, _) = app.window(watch);
+    app.init(move || hubs::init_with_watchlist(&saved, watch_app))
         .window_options(options)
         .maximized(maximized)
         .on_window(hubs::remember_window)

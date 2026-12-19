@@ -4,7 +4,6 @@
 
 use std::path::PathBuf;
 
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::api::Hub;
@@ -45,22 +44,43 @@ pub struct Settings {
     pub skyhooks: SkyhookSettings,
     /// The skyhooks page's sort: (column, descending).
     pub skyhook_sort: (String, bool),
-    /// The skyhooks marked "Low amount" or "Done", by planet, while their wormhole is up.
-    pub skyhook_marks: Vec<SkyhookMark>,
+    /// The watchlist: exits, and under each the skyhooks and hunting systems added, while the
+    /// wormhole is up.
+    pub watchlist: Vec<WatchExit>,
+    /// The connections the user added before EVE-Scout listed them, until they expire.
+    pub manual_connections: Vec<crate::api::Signature>,
 }
 
-/// A skyhook marked "Low amount" or "Done" through a wormhole: the marks last as long as it.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct SkyhookMark {
+/// An exit on the watchlist (its EVE-Scout signature id), and what was added under it.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WatchExit {
+    pub sig: String,
+    /// Added itself (right-click on the exit), not only as the parent of what is under it.
+    pub pinned: bool,
+    pub skyhooks: Vec<WatchSkyhook>,
+    pub spots: Vec<WatchSpot>,
+    /// The points of interest in range that were removed from under it (system ids).
+    pub hidden_pois: Vec<u64>,
+}
+
+/// A skyhook under a watched exit: its planet, system and the gate jumps from the exit.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WatchSkyhook {
     pub planet: u64,
-    /// The wormhole (EVE-Scout signature id) the skyhook was marked through.
-    pub wormhole: String,
-    /// When that wormhole expires at the latest.
-    pub expires: DateTime<Utc>,
-    #[serde(default)]
-    pub low: bool,
-    #[serde(default)]
-    pub done: bool,
+    pub name: String,
+    pub system: u64,
+    pub jumps: u32,
+}
+
+/// A hunting system under a watched exit, and the gate jumps from the exit.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WatchSpot {
+    pub system: u64,
+    pub name: String,
+    pub jumps: u32,
 }
 
 /// Which raidable skyhooks are listed: the reagents, and how many gate jumps from an exit.
@@ -339,7 +359,8 @@ impl Default for Settings {
             pois: default_pois(),
             skyhooks: SkyhookSettings::default(),
             skyhook_sort: ("window".into(), false),
-            skyhook_marks: Vec::new(),
+            watchlist: Vec::new(),
+            manual_connections: Vec::new(),
         }
     }
 }
@@ -423,15 +444,6 @@ mod tests {
         assert!(HubFilter::Turnur.allows(Hub::Turnur) && !HubFilter::Turnur.allows(Hub::Thera) && HubFilter::Both.allows(Hub::Thera));
         assert_eq!(SkyhookSettings { jumps: 7, ..SkyhookSettings::default() }.checked().jumps, 10);
         assert_eq!(SkyhookSettings { jumps: 20, ..SkyhookSettings::default() }.checked().jumps, 20);
-    }
-
-    #[test]
-    fn skyhook_marks_round_trip() {
-        let expires: DateTime<Utc> = "2026-12-13T12:00:00Z".parse().unwrap();
-        let m = SkyhookMark { planet: 40013312, wormhole: "abc".into(), expires, low: false, done: true };
-        let s = Settings { skyhook_marks: vec![m.clone()], ..Settings::default() };
-        let json = serde_json::to_string(&s).unwrap();
-        assert_eq!(serde_json::from_str::<Settings>(&json).unwrap().skyhook_marks, vec![m]);
     }
 
     #[test]

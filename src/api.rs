@@ -2,12 +2,12 @@
 //! A single request returns every known Thera and Turnur connection.
 
 use chrono::{DateTime, Utc};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 pub const SIGNATURES_URL: &str = "https://api.eve-scout.com/v2/public/signatures";
 
 /// A connection (wormhole signature) between a hub (Thera / Turnur) and another system.
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Signature {
     pub id: String,
     pub created_at: DateTime<Utc>,

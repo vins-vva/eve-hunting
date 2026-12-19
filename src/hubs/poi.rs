@@ -442,7 +442,7 @@ fn status_line(s: &State, k: &Kit) -> El {
         .gap(10.0)
         .child(line.font(k.ty.text_small).truncate().shrink().min_w(0.0))
         .child(el().grow(1.0))
-        .child(add_button(k))
+        .child(add_button(k, "poi-open-add", "Add point of interest", open_add))
 }
 
 static PLUS: Icon = Icon {
@@ -451,15 +451,15 @@ static PLUS: Icon = Icon {
     body: r#"<path d="M8 3V13M3 8H13" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>"#,
 };
 
-/// The green "+ Add point of interest" button, at the page's top right.
-fn add_button(k: &Kit) -> El {
+/// A green "+ Add …" button, at a page's top right.
+pub(super) fn add_button(k: &Kit, key: &str, label: &str, on_press: fn(&mut State)) -> El {
     // A solid green (#238636) that keeps white text readable in both themes.
     let green = rune::oklch(0.56, 0.14, 146.0);
     let white = Color::WHITE;
     row()
-        .key("poi-open-add")
+        .key(key.to_string())
         .role("button")
-        .label("Add point of interest")
+        .label(label.to_string())
         .h(30.0)
         .px(12.0)
         .gap(6.0)
@@ -470,8 +470,8 @@ fn add_button(k: &Kit) -> El {
         .press(green.mix(Color::BLACK, 0.15))
         .cursor(Cursor::Pointer)
         .child(icon(&PLUS, 14.0).color(white).a11y_hidden())
-        .child(text("Add point of interest").font(k.ty.ui_medium).color(white).a11y_hidden())
-        .on_press(open_add)
+        .child(text(label.to_string()).font(k.ty.ui_medium).color(white).a11y_hidden())
+        .on_press(on_press)
 }
 
 /// A row of − value + to change a number of jumps.
