@@ -39,107 +39,14 @@ fn window_key(t: &Target, now: DateTime<Utc>) -> (Phase, DateTime<Utc>) {
 }
 
 /// "closes in 1h 12m" (red under half an hour), or "opens in 8m".
-fn window_cell(k: &Kit, phase: Phase, start: DateTime<Utc>, end: DateTime<Utc>, now: DateTime<Utc>) -> SkyCell {
+fn window_cell(k: &Kit, phase: Phase, start: DateTime<Utc>, end: DateTime<Utc>, now: DateTime<Utc>) -> MenuCell {
     match phase {
         Phase::Open => {
             let left = end - now;
-            let c = SkyCell::text(format!("closes in {}", duration(left))).mono();
+            let c = MenuCell::text(format!("closes in {}", duration(left))).mono();
             if left < TimeDelta::minutes(30) { c.color(k.c.danger.icon) } else { c.color(k.c.success.icon) }
         }
-        Phase::Soon => SkyCell::text(format!("opens in {}", duration(start - now))).mono().muted(),
-    }
-}
-
-/// A row's faint tint: green when marked Done, orange when marked Low amount.
-fn row_tint(s: &State, k: &Kit, planet: u64) -> Option<Color> {
-    let strength = if k.dark { 0.12 } else { 0.14 };
-    if is_done(s, planet) {
-        Some(k.alpha(k.c.success.icon, strength))
-    } else if is_low(s, planet) {
-        Some(k.alpha(k.c.warning.icon, strength))
-    } else {
-        None
-    }
-}
-
-/// A table cell that can carry its row's tint. Without one it is the table's own cell; with one,
-/// the tint fills the whole cell, padding included, so the row reads as one band.
-pub(super) enum SkyCell {
-    Text { text: String, color: Option<Color>, mono: bool, muted: bool },
-    El(El),
-}
-
-impl SkyCell {
-    pub(super) fn text(t: impl Into<String>) -> SkyCell {
-        SkyCell::Text { text: t.into(), color: None, mono: false, muted: false }
-    }
-
-    pub(super) fn el(e: El) -> SkyCell {
-        SkyCell::El(e)
-    }
-
-    pub(super) fn mono(mut self) -> Self {
-        if let SkyCell::Text { mono, .. } = &mut self {
-            *mono = true;
-        }
-        self
-    }
-
-    pub(super) fn muted(mut self) -> Self {
-        if let SkyCell::Text { muted, .. } = &mut self {
-            *muted = true;
-        }
-        self
-    }
-
-    pub(super) fn color(mut self, c: Color) -> Self {
-        if let SkyCell::Text { color, .. } = &mut self {
-            *color = Some(c);
-        }
-        self
-    }
-
-    fn build(self, k: &Kit, tint: Option<Color>, column: &str) -> Cell {
-        let Some(tint) = tint else {
-            return match self {
-                SkyCell::Text { text, color, mono, muted } => {
-                    let mut c = Cell::text(text);
-                    if mono {
-                        c = c.mono();
-                    }
-                    if muted {
-                        c = c.muted();
-                    }
-                    if let Some(color) = color {
-                        c = c.color(color);
-                    }
-                    c
-                }
-                SkyCell::El(e) => Cell::el(e),
-            };
-        };
-        // As the table draws its own cells (rune_kit's TableStyle::from_kit, not exported).
-        let content = match self {
-            SkyCell::Text { text: t, color, mono, muted } => text(t.clone())
-                .font(if mono { k.ty.mono.features("'tnum' 1") } else { k.ty.text_small })
-                .color(color.unwrap_or(if muted { k.c.text_muted } else { k.c.text_base }))
-                .truncate()
-                .shrink()
-                .min_w(0.0)
-                .help_when_truncated(t),
-            SkyCell::El(e) => e,
-        };
-        let pad = 10.0;
-        let mut band = row()
-            .grow(1.0)
-            .h_full()
-            .min_w(0.0)
-            .center_y()
-            .child(el().key("tint").pin(Some(-pad), Some(0.0), Some(-pad), Some(0.0)).fill(tint).a11y_hidden());
-        if matches!(column, "per_hour" | "capacity" | "sec" | "jumps") {
-            band = band.child(el().grow(1.0));
-        }
-        Cell::el(band.child(content))
+        Phase::Soon => MenuCell::text(format!("opens in {}", duration(start - now))).mono().muted(),
     }
 }
 
@@ -155,7 +62,10 @@ fn sort_rows(s: &mut State, col: &str, dir: SortDir) {
             "capacity" => a.surplus_capacity.cmp(&b.surplus_capacity),
             "sec" => a.sec.total_cmp(&b.sec),
             "region" => a.region.cmp(&b.region),
-            "exit" => (hub_name(a.hub), &a.exit_name).cmp(&(hub_name(b.hub), &b.exit_name)),
+            "hub" => hub_name(a.hub).cmp(hub_name(b.hub)),
+            "exit" => a.exit_name.cmp(&b.exit_name),
+            "exit_region" => a.exit_region.cmp(&b.exit_region),
+            "exit_sig" => a.exit_sig.cmp(&b.exit_sig),
             "jumps" => a.jumps.cmp(&b.jumps),
             _ => std::cmp::Ordering::Equal,
         };
@@ -180,6 +90,30 @@ fn reagent_color(k: &Kit, r: Reagent) -> Color {
         Reagent::Magmatic => k.c.warning.icon,
         Reagent::Superionic => k.c.info.icon,
     }
+}
+
+/// A planet's name with its number set apart: "LU-HQS" then "IX" in a bold pill.
+pub(super) fn planet_name(k: &Kit, name: &str) -> El {
+    let (system, number) = name.rsplit_once(' ').unwrap_or((name, ""));
+    let mut r = row()
+        .gap(6.0)
+        .center_y()
+        .min_w(0.0)
+        .label(name.to_string())
+        .child(text(system.to_string()).font(k.ty.text_small).color(k.c.text_base).truncate().shrink().min_w(0.0));
+    if !number.is_empty() {
+        let style = TextStyle { weight: 700.0, ..k.ty.mono };
+        r = r.child(
+            row()
+                .h(18.0)
+                .px(6.0)
+                .center_y()
+                .radius(4.0)
+                .fill(k.c.layer_02)
+                .child(text(number.to_string()).font(style).color(k.c.text_base)),
+        );
+    }
+    r
 }
 
 /// "Open" on green while the bay can be stolen from, "Soon" before.
@@ -306,7 +240,6 @@ pub fn exit_card(s: &State, k: &Kit, layer: &mut Vec<El>) {
             .child(state_pill(k, n.phase(s.now)))
             .child(text(n.planet.clone()).font(k.ty.ui_medium).color(k.c.text_base).truncate().shrink())
             .child(text(format!("{:.1}", n.sec)).font(k.ty.mono).color(space_color(k, n.space)))
-            .child(mark_pills(s, k, n.planet_id))
             .child(el().grow(1.0))
             .child(route_card::jumps(
                 s,
@@ -449,31 +382,21 @@ pub fn exit_table(s: &State, k: &Kit) -> El {
     .column(TableColumn::new("reagent", "Reagent").width(130.0).sortable())
     .column(TableColumn::new("per_hour", "Units/h").width(84.0).align(Align::End).sortable())
     .column(TableColumn::new("jumps", "Distance").width(88.0).align(Align::End).sortable())
-    .column(TableColumn::new("low", "Low amount").width(100.0).resizable(false))
-    .column(TableColumn::new("done", "Done").width(64.0).resizable(false))
     .cell(move |s: &State, i, column| {
         let rows = exit_rows(s);
         let n = rows[i];
         let k = &ck;
         let phase = n.phase(s.now);
         let cell = match column {
-            "state" => SkyCell::el(state_pill(k, phase)),
+            "state" => MenuCell::el(state_pill(k, phase)),
             "window" => window_cell(k, phase, n.start, n.end, s.now),
-            "planet" if is_done(s, n.planet_id) => SkyCell::text(&n.planet).muted(),
-            "planet" => SkyCell::text(&n.planet),
-            "low" | "done" => match selected_signature(s) {
-                Some(sig) => {
-                    let mark = if column == "low" { Mark::Low } else { Mark::Done };
-                    SkyCell::el(mark_cell(s, k, n.planet_id, mark, &sig.id))
-                }
-                None => SkyCell::text(""),
-            },
-            "sec" => SkyCell::text(format!("{:.1}", n.sec)).mono().color(space_color(k, n.space)),
-            "region" => SkyCell::text(universe::universe().system(n.system_id).map_or("", |x| x.region.as_str())).muted(),
-            "reagent" => SkyCell::text(n.reagent.label()).color(reagent_color(k, n.reagent)),
-            "per_hour" => SkyCell::text(thousands(n.per_hour)).mono(),
+            "planet" => MenuCell::el(planet_name(k, &n.planet)),
+            "sec" => MenuCell::text(format!("{:.1}", n.sec)).mono().color(space_color(k, n.space)),
+            "region" => MenuCell::text(universe::universe().system(n.system_id).map_or("", |x| x.region.as_str())).muted(),
+            "reagent" => MenuCell::text(n.reagent.label()).color(reagent_color(k, n.reagent)),
+            "per_hour" => MenuCell::text(thousands(n.per_hour)).mono(),
             "jumps" => match selected_signature(s) {
-                Some(sig) => SkyCell::el(route_card::jumps(
+                Some(sig) => MenuCell::el(route_card::jumps(
                     s,
                     k,
                     format!("route-exit-sky-{}", n.planet_id),
@@ -482,11 +405,14 @@ pub fn exit_table(s: &State, k: &Kit) -> El {
                     jumps_label(n.jumps),
                     k.c.text_base,
                 )),
-                None => SkyCell::text(jumps_label(n.jumps)).mono(),
+                None => MenuCell::text(jumps_label(n.jumps)).mono(),
             },
-            _ => SkyCell::text(""),
+            _ => MenuCell::text(""),
         };
-        cell.build(k, row_tint(s, k, n.planet_id), column)
+        let end = matches!(column, "sec" | "per_hour" | "jumps");
+        let Some(sig) = selected_signature(s) else { return cell.menu(k, end, &no_menu()) };
+        let sky = settings::WatchSkyhook { planet: n.planet_id, name: n.planet.clone(), system: n.system_id, jumps: n.jumps };
+        cell.menu(k, end, &watchlist::skyhook_menu(&sig.id, sky))
     })
     .on_sort(|s: &mut State, col, dir, _| s.exit_sky_sort = (col.to_string(), dir))
     .on_select(|s: &mut State, id, _| s.exit_sky_selected = planet_of(id))
@@ -512,89 +438,6 @@ fn exit_empty(s: &State) -> String {
         Some(_) if s.raidable_at.is_none() => "Loading the raidable skyhooks…".into(),
         Some(_) => "No raidable skyhook within range · Settings › Skyhooks for reagents, range and how soon".into(),
     }
-}
-
-// ---------------------------------------------------------------------------------------------
-// Marks: "Low amount" and "Done", while the wormhole they were set through is up
-
-/// A mark the user puts on a skyhook.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Mark {
-    Low,
-    Done,
-}
-
-/// Whether a skyhook's marks still hold: their wormhole hasn't expired, and EVE-Scout still
-/// lists it (once its list has come).
-fn holds(s: &State, m: &settings::SkyhookMark) -> bool {
-    s.now < m.expires && (!s.loaded_once || s.all.iter().any(|x| x.id == m.wormhole))
-}
-
-fn mark_of(s: &State, planet: u64) -> Option<&settings::SkyhookMark> {
-    s.sky_marks.get(&planet).filter(|m| holds(s, m))
-}
-
-pub fn is_done(s: &State, planet: u64) -> bool {
-    mark_of(s, planet).is_some_and(|m| m.done)
-}
-
-pub fn is_low(s: &State, planet: u64) -> bool {
-    mark_of(s, planet).is_some_and(|m| m.low)
-}
-
-/// The marks to save: those whose wormhole is still up, by planet.
-pub fn saved_marks(s: &State) -> Vec<settings::SkyhookMark> {
-    let mut list: Vec<_> = s.sky_marks.values().filter(|m| holds(s, m) && (m.low || m.done)).cloned().collect();
-    list.sort_by_key(|m| m.planet);
-    list
-}
-
-/// A click on a checkbox, through the wormhole `exit` (signature id): the mark on or off. The
-/// skyhook's marks then last as long as that wormhole.
-pub fn toggle_mark(s: &mut State, planet: u64, mark: Mark, exit: &str) {
-    let Some(sig) = s.all.iter().find(|x| x.id == exit) else { return };
-    let (wormhole, expires) = (sig.id.clone(), sig.expires_at);
-    let (mut low, mut done) = (is_low(s, planet), is_done(s, planet));
-    match mark {
-        Mark::Low => low ^= true,
-        Mark::Done => done ^= true,
-    }
-    if low || done {
-        s.sky_marks.insert(planet, settings::SkyhookMark { planet, wormhole, expires, low, done });
-    } else {
-        s.sky_marks.remove(&planet);
-    }
-}
-
-/// A grid's "Low" or "Done" checkbox; its marks last as long as the wormhole `exit`.
-fn mark_cell(s: &State, k: &Kit, planet: u64, mark: Mark, exit: &str) -> El {
-    let exit = exit.to_string();
-    let (on, label) = match mark {
-        Mark::Low => (is_low(s, planet), "Low amount"),
-        Mark::Done => (is_done(s, planet), "Done"),
-    };
-    Checkbox::new(on)
-        .label(label)
-        .hide_label()
-        .on_toggle(move |s: &mut State| toggle_mark(s, planet, mark, &exit))
-        .build(k)
-}
-
-fn mark_pill(k: &Kit, label: &str, bg: Color, fg: Color) -> El {
-    let style = TextStyle { weight: 650.0, ..k.ty.small };
-    row().h(18.0).px(6.0).center_y().radius(4.0).fill(bg).child(text(label.to_string()).font(style).color(fg))
-}
-
-/// "LOW" and "DONE", as marked (in the Skyhooks column's card).
-fn mark_pills(s: &State, k: &Kit, planet: u64) -> El {
-    let mut r = row().gap(4.0).center_y();
-    if is_low(s, planet) {
-        r = r.child(mark_pill(k, "LOW", k.c.warning.bg, k.c.warning.fg));
-    }
-    if is_done(s, planet) {
-        r = r.child(mark_pill(k, "DONE", k.c.layer_02, k.c.text_muted));
-    }
-    r
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -676,6 +519,11 @@ fn hub_filter(s: &State, k: &Kit) -> El {
         .fit()
         .on_pick(|s: &mut State, i, _| {
             s.skyhook_filter.hubs = HubFilter::ALL[i];
+            // The Hub column hides with one hub: its sort goes back to the window.
+            if s.skyhook_filter.hubs != HubFilter::Both && s.sky_sort.0 == "hub" {
+                s.sky_sort = ("window".into(), SortDir::Ascending);
+                s.sky_table.set_sort("window".to_string(), SortDir::Ascending);
+            }
             recompute_skyhooks(s);
         })
         .build(k)
@@ -715,7 +563,7 @@ fn details(s: &State, k: &Kit) -> El {
 
 fn table(s: &State, k: &Kit) -> El {
     let ck = k.clone();
-    Table::new(
+    let mut table = Table::new(
         |s: &State| &s.sky_table,
         |s: &mut State| &mut s.sky_table,
         |s: &State| s.sky_rows.len(),
@@ -723,35 +571,40 @@ fn table(s: &State, k: &Kit) -> El {
     )
     .name("Raidable skyhooks")
     .column(TableColumn::new("state", "").width(64.0).resizable(false))
-    .column(TableColumn::new("window", "Window").width(150.0).sortable())
-    .column(TableColumn::new("planet", "Planet").flex(1.0).min(110.0).sortable())
-    .column(TableColumn::new("reagent", "Reagent").width(130.0).sortable())
+    .column(TableColumn::new("window", "Window").width(136.0).sortable())
+    .column(TableColumn::new("planet", "Planet").flex(1.0).min(100.0).sortable())
+    .column(TableColumn::new("reagent", "Reagent").width(112.0).sortable())
     .column(TableColumn::new("per_hour", "Units/h").width(84.0).align(Align::End).sortable())
     .column(TableColumn::new("capacity", "Surplus max").width(104.0).align(Align::End).sortable())
     .column(TableColumn::new("sec", "Sec").width(56.0).align(Align::End).sortable())
-    .column(TableColumn::new("region", "Region").flex(0.8).min(90.0).sortable())
-    .column(TableColumn::new("exit", "Closest exit").flex(1.0).min(120.0).sortable())
-    .column(TableColumn::new("jumps", "Jumps").width(80.0).align(Align::End).sortable())
-    .column(TableColumn::new("low", "Low amount").width(100.0).resizable(false))
-    .column(TableColumn::new("done", "Done").width(64.0).resizable(false))
-    .cell(move |s: &State, i, column| {
+    .column(TableColumn::new("region", "Region").flex(0.8).min(80.0).sortable());
+    // Which hub, only when both are listed.
+    if s.skyhook_filter.hubs == HubFilter::Both {
+        table = table.column(TableColumn::new("hub", "Hub").width(64.0).sortable());
+    }
+    table
+        .column(TableColumn::new("exit", "Closest exit").flex(0.9).min(90.0).sortable())
+        .column(TableColumn::new("exit_region", "Exit region").flex(0.8).min(80.0).sortable())
+        .column(TableColumn::new("exit_sig", "Sig").width(84.0).sortable())
+        .column(TableColumn::new("jumps", "Jumps").width(80.0).align(Align::End).sortable())
+        .cell(move |s: &State, i, column| {
         let t = &s.sky_rows[i];
         let k = &ck;
         let phase = t.phase(s.now);
         let cell = match column {
-            "state" => SkyCell::el(state_pill(k, phase)),
+            "state" => MenuCell::el(state_pill(k, phase)),
             "window" => window_cell(k, phase, t.start, t.end, s.now),
-            "planet" if is_done(s, t.planet_id) => SkyCell::text(&t.planet).muted(),
-            "planet" => SkyCell::text(&t.planet),
-            "low" => SkyCell::el(mark_cell(s, k, t.planet_id, Mark::Low, &t.exit)),
-            "done" => SkyCell::el(mark_cell(s, k, t.planet_id, Mark::Done, &t.exit)),
-            "reagent" => SkyCell::text(t.reagent.label()).color(reagent_color(k, t.reagent)),
-            "per_hour" => SkyCell::text(thousands(t.per_hour)).mono(),
-            "capacity" => SkyCell::text(thousands(t.surplus_capacity)).mono().muted(),
-            "sec" => SkyCell::text(format!("{:.1}", t.sec)).mono().color(space_color(k, t.space)),
-            "region" => SkyCell::text(&t.region).muted(),
-            "exit" => SkyCell::text(format!("{} › {}", hub_name(t.hub), t.exit_name)),
-            "jumps" => SkyCell::el(route_card::jumps(
+            "planet" => MenuCell::el(planet_name(k, &t.planet)),
+            "reagent" => MenuCell::text(t.reagent.label()).color(reagent_color(k, t.reagent)),
+            "per_hour" => MenuCell::text(thousands(t.per_hour)).mono(),
+            "capacity" => MenuCell::text(thousands(t.surplus_capacity)).mono().muted(),
+            "sec" => MenuCell::text(format!("{:.1}", t.sec)).mono().color(space_color(k, t.space)),
+            "region" => MenuCell::text(&t.region).muted(),
+            "hub" => MenuCell::text(hub_name(t.hub)),
+            "exit" => MenuCell::text(&t.exit_name),
+            "exit_region" => MenuCell::text(&t.exit_region).muted(),
+            "exit_sig" => MenuCell::el(hub_sig_pill(k, &t.exit_sig)),
+            "jumps" => MenuCell::el(route_card::jumps(
                 s,
                 k,
                 format!("route-sky-{}", t.planet_id),
@@ -760,9 +613,11 @@ fn table(s: &State, k: &Kit) -> El {
                 jumps_label(t.jumps),
                 k.c.text_base,
             )),
-            _ => SkyCell::text(""),
+            _ => MenuCell::text(""),
         };
-        cell.build(k, row_tint(s, k, t.planet_id), column)
+        let end = matches!(column, "per_hour" | "capacity" | "sec" | "jumps");
+        let sky = settings::WatchSkyhook { planet: t.planet_id, name: t.planet.clone(), system: t.system_id, jumps: t.jumps };
+        cell.menu(k, end, &watchlist::skyhook_menu(&t.exit, sky))
     })
     .on_sort(|s: &mut State, col, dir, _| sort_rows(s, col, dir))
     .on_select(|s: &mut State, id, _| s.sky_selected = planet_of(id))
@@ -881,19 +736,6 @@ mod tests {
     }
 
     #[test]
-    fn marked_rows_are_tinted() {
-        let mut s = loaded();
-        let k = Kit::neutral(true);
-        let t = s.sky_rows[0].clone();
-        assert!(row_tint(&s, &k, t.planet_id).is_none());
-        toggle_mark(&mut s, t.planet_id, Mark::Low, &t.exit);
-        let low = row_tint(&s, &k, t.planet_id).unwrap();
-        toggle_mark(&mut s, t.planet_id, Mark::Done, &t.exit);
-        let done = row_tint(&s, &k, t.planet_id).unwrap();
-        assert_ne!(low, done, "Done shows over Low amount");
-    }
-
-    #[test]
     fn the_page_and_its_settings_are_kept() {
         let mut s = loaded();
         s.view = View::Skyhooks;
@@ -928,50 +770,6 @@ mod tests {
         // No connection selected: nothing listed.
         s.pages[0].selected = None;
         assert!(exit_rows(&s).is_empty());
-    }
-
-    #[test]
-    fn marks_last_as_long_as_their_wormhole() {
-        let mut s = loaded();
-        let t = s.sky_rows[0].clone();
-        toggle_mark(&mut s, t.planet_id, Mark::Low, &t.exit);
-        toggle_mark(&mut s, t.planet_id, Mark::Done, &t.exit);
-        assert!(is_low(&s, t.planet_id) && is_done(&s, t.planet_id));
-        // Kept between runs.
-        let back = init_with(&snapshot(&s));
-        assert_eq!(back.sky_marks.get(&t.planet_id), s.sky_marks.get(&t.planet_id));
-        // A second click takes one off; the other stays.
-        toggle_mark(&mut s, t.planet_id, Mark::Low, &t.exit);
-        assert!(!is_low(&s, t.planet_id) && is_done(&s, t.planet_id));
-        // Past the skyhook's window, the mark stays while the wormhole is up.
-        let expires = s.all.iter().find(|x| x.id == t.exit).unwrap().expires_at;
-        assert!(expires > t.end);
-        s.now = t.end + TimeDelta::minutes(1);
-        assert!(is_done(&s, t.planet_id));
-        // The wormhole collapses (EVE-Scout drops it): the marks go.
-        let list: Vec<_> = s.all.iter().filter(|x| x.id != t.exit).cloned().collect();
-        let now = s.now;
-        merge(&mut s, list, now);
-        assert!(!is_done(&s, t.planet_id));
-        assert!(saved_marks(&s).is_empty());
-    }
-
-    #[test]
-    fn marks_go_when_their_wormhole_expires_and_reset_all_clears_them() {
-        let mut s = loaded();
-        let t = s.sky_rows[0].clone();
-        toggle_mark(&mut s, t.planet_id, Mark::Done, &t.exit);
-        toggle_mark(&mut s, t.planet_id, Mark::Done, &t.exit);
-        assert!(s.sky_marks.is_empty(), "nothing left: no entry");
-        toggle_mark(&mut s, t.planet_id, Mark::Low, &t.exit);
-        let expires = s.all.iter().find(|x| x.id == t.exit).unwrap().expires_at;
-        let now = s.now;
-        s.now = expires;
-        assert!(!is_low(&s, t.planet_id), "expired");
-        s.now = now;
-        assert!(!everything_is_default(&s));
-        Reset::All.run(&mut s);
-        assert!(s.sky_marks.is_empty());
     }
 
     #[test]

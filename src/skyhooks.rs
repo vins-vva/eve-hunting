@@ -106,6 +106,9 @@ pub struct Target {
     pub hub: Hub,
     pub exit_system_id: u64,
     pub exit_name: String,
+    /// The exit system's region, and the wormhole's signature on the hub's side.
+    pub exit_region: String,
+    pub exit_sig: String,
     pub jumps: u32,
 }
 
@@ -242,6 +245,8 @@ pub fn reach(u: &Universe, raidable: &[Raidable], exits: &[Signature], filter: F
                 hub: exit.hub(),
                 exit_system_id: exit.in_system_id,
                 exit_name: exit.in_system_name.clone(),
+                exit_region: u.system(exit.in_system_id).map_or_else(|| exit.in_region_name.clone(), |x| x.region.clone()),
+                exit_sig: exit.out_signature.clone(),
                 jumps,
             })
         })

@@ -37,19 +37,29 @@ where the ratters are before you jump.
   the settings' Skyhooks tab). Each shows its window (*closes in 52m*, *opens in 1h 18m*), its
   planet, its reagent (Magmatic Gas above lava planets, Superionic Ice above ice planets, either
   or both in the settings), the units it harvests per hour and what its surplus bay holds at most,
-  and the closest exit with the gate jumps from it; Thera, Turnur or Both picks the exits it
-  measures from. On the Thera and Turnur pages, a **Skyhooks**
+  and the closest exit (its system, region and hub-side sig) with the gate jumps from it; Thera,
+  Turnur or Both picks the exits it measures from (with Both, a Hub column says which). On the Thera and Turnur pages, a **Skyhooks**
   column counts the raidable skyhooks within range of each exit: those open now, then in
   parentheses those opening soon (within 30 min to 8 h, 2 h by default, or Off, in the settings;
   ESI lists skyhooks about two hours ahead). Click it for a
   card listing each one with its reagent, units per hour, window and jumps.
   Under the connections, the **Hunting spots / Skyhooks** switch lists either the selected
   exit's hunting spots or its raidable skyhooks (window, planet, reagent, units per hour, jumps).
-- **Skyhook marks**: tick **Low amount** or **Done** in a skyhook's row (on the Skyhooks page or
-  under a selected connection). The marks last as long as the wormhole the skyhook is reached
-  through; when it collapses or expires, they go. Done skyhooks are greyed out, and the marks
-  show in the Skyhooks column's card too. Marked rows are tinted: orange for Low amount, green
-  for Done.
+- **Your own connections**: **+ Add connection** (top right of the Thera and Turnur pages) adds
+  a wormhole you just scanned, before EVE-Scout lists it: hub, exit system, the sigs (optional),
+  max size and life (fresh, about 16 h, or end of life, under 4 h). It shows marked **MINE**
+  with its hunting spots and skyhooks, is saved, and goes when it would have expired
+  (right-click › **Edit my connection…** to change it, keeping its expiry unless you pick
+  another life, or **Remove my connection** to drop it sooner). EVE-Scout's refreshes never
+  overwrite it; once EVE-Scout lists the same connection (same hub and exit system, and the hub
+  sig if you typed it), its row replaces yours, without a NEW mark, and takes over its place in
+  the watchlist and the selection.
+- **Watchlist**: a tall, thin window of its own (the nav's **Watchlist** row opens it). Right-click
+  an exit, a skyhook or a hunting system › **Add to watchlist**: each is listed under its exit
+  (system, region and sig), the skyhooks with their jumps and window, the hunting systems with
+  their jumps and NPC kills, and the points of interest within the exit's range with their
+  jumps and comment. An exit shows while it was added itself or holds something. Click a row to
+  copy its system; right-click › **Remove from watchlist**. Exits go when their wormhole does.
 - **Routes**: click any number of jumps (the route column, the spots' distance, the points of
   interest's jumps and their card) for the gate route behind it: each system with its
   security, and the region where it changes. A click elsewhere or Esc closes it.
@@ -66,7 +76,7 @@ where the ratters are before you jump.
 
 ![A POI pin's card: the points of interest within reach of Aurohunen](shots/poi-hint-dark.png)
 
-![Raidable skyhooks within 10 jumps of an exit, the open ones first, a few marked Low amount or Done](shots/skyhooks-dark.png)
+![Raidable skyhooks within 10 jumps of an exit, the open ones first](shots/skyhooks-dark.png)
 
 ![The skyhooks within range of the selected exit](shots/exit-skyhooks-dark.png)
 
@@ -128,8 +138,9 @@ Scenes: `demo`, `demo-turnur`, `demo-tall` (splitter dragged), `demo-null` (null
 `demo-settings` (dialog open), `demo-light` (light theme forced), `demo-route` (routing to
 Amarr), `demo-search` (system suggestions open), `demo-poi` (points of interest), `demo-poi-hint` (a POI pin's card), `demo-poi-tall` (its splitter dragged), `demo-settings-confirm` (a reset to confirm),
 `demo-poi-add` and `demo-poi-edit` (its dialog), `demo-skyhooks` (raidable skyhooks),
-`demo-skyhook-hint` (an exit's skyhooks card), `demo-exit-skyhooks` (an exit's skyhooks listed), `demo-skyhook-marks` (skyhooks
-marked Low amount or Done) and `demo-settings-skyhooks` (their settings).
+`demo-skyhook-hint` (an exit's skyhooks card), `demo-exit-skyhooks` (an exit's skyhooks listed) and
+`demo-settings-skyhooks` (their settings), `demo-add-connection` (adding a connection) and
+`demo-mine` (one added), `demo-edit-connection` (editing it). The watchlist window: `--window watchlist --scene watch-demo`.
 
 To regenerate the stargate map and the skyhook planets after CCP changes them (it downloads
 CCP's static data, about 100 MB):

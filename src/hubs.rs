@@ -24,7 +24,11 @@ use rune_kit::{
 
 mod poi;
 mod route_card;
+mod manual;
 mod skyhook_page;
+pub mod watchlist;
+
+use watchlist::MenuCell;
 
 use crate::api::{self, Hub, Signature, Space};
 use crate::settings::{self, DetailTab, HubFilter, NewMinutes, PageSorts, PoiKind, Settings, SkyhookSettings, ThemeChoice, WindowPlace};
@@ -220,8 +224,16 @@ pub struct State {
     exit_sky_table: TableState,
     exit_sky_sort: (String, SortDir),
     exit_sky_selected: Option<u64>,
-    /// The skyhooks marked "Low amount" or "Done", by planet.
-    sky_marks: HashMap<u64, settings::SkyhookMark>,
+
+    // Watchlist: the exits watched and what is under each, the watchlist window's handle and
+    // what it was last sent
+    watch: Vec<settings::WatchExit>,
+    watch_app: Option<rune::AppHandle<watchlist::WatchState>>,
+    watch_sent: Option<watchlist::Snapshot>,
+
+    // The connections the user added (kept apart from EVE-Scout's), and the add dialog
+    manual: Vec<Signature>,
+    conn: manual::ConnForm,
 
     // Splitter between the connections and the hunting section
     bottom_h: f32,
@@ -278,6 +290,13 @@ pub fn init() -> State {
     init_with(&Settings::default())
 }
 
+/// The state the app opens with, with the watchlist window to send the list to.
+pub fn init_with_watchlist(saved: &Settings, watch: rune::AppHandle<watchlist::WatchState>) -> State {
+    let mut s = init_with(saved);
+    s.watch_app = Some(watch);
+    s
+}
+
 /// The state the app opens with, from the saved settings.
 pub fn init_with(saved: &Settings) -> State {
     let dir = |desc: bool| if desc { SortDir::Descending } else { SortDir::Ascending };
@@ -300,7 +319,7 @@ pub fn init_with(saved: &Settings) -> State {
     let mut nav = PaneState::new(180.0).range(140.0, 320.0);
     nav.set_width(saved.nav_width);
     nav.set_open(saved.nav_open);
-    State {
+    let mut s = State {
         all: Vec::new(),
         pages,
         current: if saved.page < HUBS.len() { saved.page } else { 0 },
@@ -356,7 +375,11 @@ pub fn init_with(saved: &Settings) -> State {
         },
         exit_sky_sort: ("window".into(), SortDir::Ascending),
         exit_sky_selected: None,
-        sky_marks: saved.skyhook_marks.iter().map(|n| (n.planet, n.clone())).collect(),
+        watch: saved.watchlist.clone(),
+        watch_app: None,
+        watch_sent: None,
+        manual: saved.manual_connections.clone(),
+        conn: manual::ConnForm::default(),
         bottom_h: if saved.bottom_h.is_finite() { saved.bottom_h } else { SPLIT_DEFAULT },
         split_area_h: None,
         poi_list_h: saved.poi_list_h.filter(|h| h.is_finite()),
@@ -378,7 +401,12 @@ pub fn init_with(saved: &Settings) -> State {
         flash: None,
         inbox: Arc::new(Mutex::new(Vec::new())),
         refresh_tx: None,
+    };
+    // The user's connections show before EVE-Scout's list comes.
+    if !s.manual.is_empty() {
+        manual::rebuild(&mut s);
     }
+    s
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -442,6 +470,9 @@ pub fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
             if s.reach.targets.iter().any(|t| crossed(t.start) || t.end <= s.now) {
                 recompute_skyhooks(s);
             }
+            if manual::expire(s) {
+                manual::rebuild(s);
+            }
         }
     }
     tx.wake_after(Duration::from_secs_f64(CLOCK_TICK));
@@ -480,6 +511,7 @@ pub fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
     if changed {
         update_title(s, tx);
     }
+    watchlist::sync(s);
     save_if_changed(s);
     changed
 }
@@ -530,7 +562,8 @@ fn snapshot(s: &State) -> Settings {
         pois: poi::save(&s.pois),
         skyhooks: s.skyhook_filter,
         skyhook_sort: (s.sky_sort.0.clone(), desc(s.sky_sort.1)),
-        skyhook_marks: skyhook_page::saved_marks(s),
+        watchlist: s.watch.clone(),
+        manual_connections: s.manual.clone(),
     }
 }
 
@@ -602,11 +635,13 @@ fn reset_all(s: &mut State) {
     s.theme = fresh.theme;
     s.new_minutes = fresh.new_minutes;
     s.detail = fresh.detail;
-    s.sky_marks.clear();
     s.skyhook_filter = fresh.skyhook_filter;
     s.sky_sort = fresh.sky_sort.clone();
     s.sky_table.set_sort(fresh.sky_sort.0.clone(), fresh.sky_sort.1);
-    recompute_skyhooks(s);
+    s.watch.clear();
+    s.manual.clear();
+    manual::rebuild(s);
+    watchlist::sync(s);
 }
 
 /// Whether the settings are those of a first launch, the window's place and page aside.
@@ -697,9 +732,17 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, _: &mut Tx) -> bool {
 }
 
 /// Replaces the list with the one received, noting connections that weren't there before.
+///
+/// The user's connections are kept apart and added after it; those it now lists give way to
+/// its own rows, which take over their watchlist entries and selection and aren't marked NEW.
 fn merge(s: &mut State, list: Vec<Signature>, now: DateTime<Utc>) {
+    let handed = manual::reconcile(s, &list, now);
+    for (mine, theirs) in &handed {
+        manual::hand_over(s, mine, theirs);
+    }
     if s.loaded_once {
-        let known: HashSet<&str> = s.all.iter().map(|x| x.id.as_str()).collect();
+        let mut known: HashSet<&str> = s.all.iter().map(|x| x.id.as_str()).collect();
+        known.extend(handed.iter().map(|(_, theirs)| theirs.as_str()));
         let fresh: Vec<String> = list.iter().filter(|x| !known.contains(x.id.as_str())).map(|x| x.id.clone()).collect();
         for id in fresh {
             s.first_seen.insert(id, now);
@@ -708,6 +751,7 @@ fn merge(s: &mut State, list: Vec<Signature>, now: DateTime<Utc>) {
     let ids: HashSet<&str> = list.iter().map(|x| x.id.as_str()).collect();
     s.first_seen.retain(|id, _| ids.contains(id.as_str()));
     s.all = list;
+    s.all.extend(s.manual.iter().cloned());
     s.loaded_once = true;
     s.last_update = Some(now);
     s.error = None;
@@ -841,6 +885,8 @@ fn select_connection(s: &mut State, id: &str) {
 enum Field {
     Route,
     Poi,
+    /// The exit system of a connection being added.
+    Conn,
 }
 
 impl Field {
@@ -849,6 +895,7 @@ impl Field {
         match self {
             Field::Route => "system-search",
             Field::Poi => "poi-search",
+            Field::Conn => "conn-search",
         }
     }
 
@@ -856,6 +903,7 @@ impl Field {
         match self {
             Field::Route => &s.search,
             Field::Poi => &s.poi_search,
+            Field::Conn => &s.conn.search,
         }
     }
 
@@ -863,6 +911,7 @@ impl Field {
         match self {
             Field::Route => &mut s.search,
             Field::Poi => &mut s.poi_search,
+            Field::Conn => &mut s.conn.search,
         }
     }
 }
@@ -932,6 +981,11 @@ fn search_edited(s: &mut State, f: Field) {
                 s.poi_pick = None;
             }
         }
+        Field::Conn => {
+            if s.conn.pick.and_then(system_name).is_some_and(|name| !s.conn.search.names(name)) {
+                s.conn.pick = None;
+            }
+        }
     }
 }
 
@@ -944,6 +998,7 @@ fn search_pick(s: &mut State, f: Field, id: u64) {
     match f {
         Field::Route => set_target(s, Some(id)),
         Field::Poi => s.poi_pick = Some(id),
+        Field::Conn => s.conn.pick = Some(id),
     }
 }
 
@@ -953,6 +1008,7 @@ fn search_clear(s: &mut State, f: Field) {
     match f {
         Field::Route => set_target(s, None),
         Field::Poi => s.poi_pick = None,
+        Field::Conn => s.conn.pick = None,
     }
 }
 
@@ -1239,6 +1295,8 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     // After the dialog, so its system suggestions show over it.
     system_suggestions(s, &k, Field::Route, &mut layer);
     system_suggestions(s, &k, Field::Poi, &mut layer);
+    manual::dialog(s, &k, &mut layer);
+    system_suggestions(s, &k, Field::Conn, &mut layer);
     settings_dialog(s, &k, &mut layer);
     rune_kit::root(body, layer)
 }
@@ -1511,6 +1569,7 @@ fn nav(s: &State, k: &Kit) -> El {
                 .key("nav-poi"),
         )
         .child(skyhook_page::nav_row(s, k))
+        .child(watchlist::nav_row(s, k))
         .build(k)
 }
 
@@ -1632,7 +1691,9 @@ fn status(s: &State, k: &Kit) -> El {
     if n_new > 0 {
         bar = bar.child(Badge::new(format!("{n_new} new")).variant(BadgeVariant::Accent).build(k));
     }
-    bar.child(line)
+    bar.child(line.truncate().shrink().min_w(0.0))
+        .child(el().grow(1.0))
+        .child(poi::add_button(k, "add-connection", "Add connection", manual::open_add))
 }
 
 fn filters(s: &State, k: &Kit) -> El {
@@ -1780,49 +1841,53 @@ fn connections(s: &State, k: &Kit) -> El {
         let sig = &s.page().rows[i];
         let k = &ck;
         let hunt = s.hunts.get(&sig.id);
-        match column {
-            "state" if is_new(s, sig) => Cell::el(Badge::new("NEW").variant(BadgeVariant::Accent).build(k)),
-            "system" => Cell::text(&sig.in_system_name),
+        let cell = match column {
+            "state" if manual::is_mine(sig) => MenuCell::el(Badge::new("MINE").variant(BadgeVariant::Neutral).build(k)),
+            "state" if is_new(s, sig) => MenuCell::el(Badge::new("NEW").variant(BadgeVariant::Accent).build(k)),
+            "system" => MenuCell::text(&sig.in_system_name),
             "route" => match (route_jumps(s, sig), s.target) {
                 (Some(n), Some(target)) => {
                     let color = if Some(n) == closest { k.c.text_accent } else { k.c.text_base };
-                    Cell::el(route_card::jumps(s, k, format!("route-conn-{}", sig.id), sig.in_system_id, target, n.to_string(), color))
+                    MenuCell::el(route_card::jumps(s, k, format!("route-conn-{}", sig.id), sig.in_system_id, target, n.to_string(), color))
                 }
-                _ => Cell::text("—").muted(),
+                _ => MenuCell::text("—").muted(),
             },
-            "poi" => poi::exit_cell(s, k, sig).map_or_else(|| Cell::text(""), Cell::el),
-            "class" => Cell::text(sig.class_label()).color(space_color(k, sig.space())),
-            "region" => Cell::text(&sig.in_region_name).muted(),
-            "hub_sig" => Cell::el(hub_sig_pill(k, &sig.out_signature)),
-            "in_sig" => Cell::text(&sig.in_signature).mono(),
-            "size" => Cell::text(sig.size_label()),
-            "type" => Cell::text(&sig.wh_type).mono().muted(),
+            "poi" => poi::exit_cell(s, k, sig).map_or_else(|| MenuCell::text(""), MenuCell::el),
+            "class" => MenuCell::text(sig.class_label()).color(space_color(k, sig.space())),
+            "region" => MenuCell::text(&sig.in_region_name).muted(),
+            "hub_sig" if sig.out_signature.is_empty() => MenuCell::text("—").muted(),
+            "hub_sig" => MenuCell::el(hub_sig_pill(k, &sig.out_signature)),
+            "in_sig" => MenuCell::text(&sig.in_signature).mono(),
+            "size" => MenuCell::text(sig.size_label()),
+            "type" => MenuCell::text(&sig.wh_type).mono().muted(),
             "remaining" => {
                 let left = sig.expires_at - s.now;
-                let c = Cell::text(duration(left)).mono();
+                let c = MenuCell::text(duration(left)).mono();
                 match remaining_color(k, left) {
                     Some(color) => c.color(color),
                     None => c,
                 }
             }
-            "age" => Cell::text(duration(s.now - sig.created_at)).mono().muted(),
+            "age" => MenuCell::text(duration(s.now - sig.created_at)).mono().muted(),
             "best" => match (sig.space(), hunt.and_then(|h| h.best())) {
-                (Space::Wormhole, _) => Cell::text("—").muted(),
+                (Space::Wormhole, _) => MenuCell::text("—").muted(),
                 (_, Some(b)) => {
-                    let c = Cell::text(format!("{} · {} NPC · {}", b.name, b.act.npc_kills, jumps_label(b.distance)));
+                    let c = MenuCell::text(format!("{} · {} NPC · {}", b.name, b.act.npc_kills, jumps_label(b.distance)));
                     if b.act.npc_kills >= HOT_NPC { c.color(k.c.text_accent) } else { c }
                 }
-                (_, None) if s.stats.is_some() => Cell::text("no activity").muted(),
-                (_, None) => Cell::text("…").muted(),
+                (_, None) if s.stats.is_some() => MenuCell::text("no activity").muted(),
+                (_, None) => MenuCell::text("…").muted(),
             },
             "npc_total" => match hunt {
-                Some(h) if sig.space() != Space::Wormhole => Cell::text(h.total_npc.to_string()).mono(),
-                _ => Cell::text(""),
+                Some(h) if sig.space() != Space::Wormhole => MenuCell::text(h.total_npc.to_string()).mono(),
+                _ => MenuCell::text(""),
             },
-            "skyhooks" if sig.space() == Space::Wormhole || s.raidable_at.is_none() => Cell::text(""),
-            "skyhooks" => skyhook_page::exit_cell(s, k, sig).map_or_else(|| Cell::text("0").mono().muted(), Cell::el),
-            _ => Cell::text(""),
-        }
+            "skyhooks" if sig.space() == Space::Wormhole || s.raidable_at.is_none() => MenuCell::text(""),
+            "skyhooks" => skyhook_page::exit_cell(s, k, sig).map_or_else(|| MenuCell::text("0").mono().muted(), MenuCell::el),
+            _ => MenuCell::text(""),
+        };
+        let end = matches!(column, "route" | "remaining" | "age" | "skyhooks" | "npc_total");
+        cell.menu(k, end, &watchlist::exit_menu(&sig.id))
     })
     .on_sort(|s: &mut State, col, dir, _| {
         let i = s.current;
@@ -1877,6 +1942,11 @@ fn system_actions(k: &Kit, name: &str, region: &str, id: u64, space: Space) -> E
         )
 }
 
+/// A right-click that opens nothing.
+fn no_menu() -> watchlist::MenuFn {
+    std::rc::Rc::new(|_: &mut State, _, _: &mut Tx| {})
+}
+
 fn selected_signature(s: &State) -> Option<&Signature> {
     let page = s.page();
     page.selected.as_ref().and_then(|id| page.rows.iter().find(|r| &r.id == id))
@@ -1891,14 +1961,19 @@ fn details(s: &State, k: &Kit) -> El {
             .unwrap_or_else(|| "Select a connection to see its hunting spots · double-click or Enter copies the system name".into());
         return bar.child(text(hint).font(k.ty.text_small).color(k.c.text_muted));
     };
+    // The sigs known: both, either, or none yet (a connection the user added).
+    let sigs = match (sig.out_signature.as_str(), sig.in_signature.as_str()) {
+        ("", "") => String::new(),
+        (hub, "") => format!(" · sig {hub}"),
+        ("", exit) => format!(" · exit sig {exit}"),
+        (hub, exit) => format!(" · sig {hub} / {exit}"),
+    };
     let summary = format!(
-        "{} ({}, {}) · via {} · sig {} / {} · {} · expires in {}",
+        "{} ({}, {}) · via {}{sigs} · {} · expires in {}",
         sig.in_system_name,
         sig.class_label(),
         sig.in_region_name,
         sig.out_system_name,
-        sig.out_signature,
-        sig.in_signature,
         sig.size_label(),
         duration(sig.expires_at - s.now)
     );
@@ -1997,12 +2072,12 @@ fn spots(s: &State, k: &Kit) -> El {
     .cell(move |s: &State, i, column| {
         let x = &s.page().spots[i];
         let k = &ck;
-        match column {
-            "system" => Cell::text(&x.name),
-            "sec" => Cell::text(format!("{:.1}", x.sec)).mono().color(space_color(k, x.space)),
-            "region" => Cell::text(&x.region).muted(),
+        let cell = match column {
+            "system" => MenuCell::text(&x.name),
+            "sec" => MenuCell::text(format!("{:.1}", x.sec)).mono().color(space_color(k, x.space)),
+            "region" => MenuCell::text(&x.region).muted(),
             "distance" => match selected_signature(s) {
-                Some(sig) => Cell::el(route_card::jumps(
+                Some(sig) => MenuCell::el(route_card::jumps(
                     s,
                     k,
                     format!("route-spot-{}", x.id),
@@ -2011,18 +2086,22 @@ fn spots(s: &State, k: &Kit) -> El {
                     jumps_label(x.distance),
                     k.c.text_base,
                 )),
-                None => Cell::text(jumps_label(x.distance)).mono(),
+                None => MenuCell::text(jumps_label(x.distance)).mono(),
             },
             "npc" => {
-                let c = Cell::text(x.act.npc_kills.to_string()).mono();
+                let c = MenuCell::text(x.act.npc_kills.to_string()).mono();
                 if x.act.npc_kills >= HOT_NPC { c.color(k.c.text_accent) } else { c }
             }
-            "jumps" => Cell::text(x.act.jumps.to_string()).mono(),
-            "ships" if x.act.ship_kills > 0 => Cell::text(x.act.ship_kills.to_string()).mono().color(k.c.danger.icon),
-            "pods" if x.act.pod_kills > 0 => Cell::text(x.act.pod_kills.to_string()).mono().color(k.c.danger.icon),
-            "ships" | "pods" => Cell::text("0").mono().muted(),
-            _ => Cell::text(""),
-        }
+            "jumps" => MenuCell::text(x.act.jumps.to_string()).mono(),
+            "ships" if x.act.ship_kills > 0 => MenuCell::text(x.act.ship_kills.to_string()).mono().color(k.c.danger.icon),
+            "pods" if x.act.pod_kills > 0 => MenuCell::text(x.act.pod_kills.to_string()).mono().color(k.c.danger.icon),
+            "ships" | "pods" => MenuCell::text("0").mono().muted(),
+            _ => MenuCell::text(""),
+        };
+        let Some(sig) = selected_signature(s) else { return cell.menu(k, false, &no_menu()) };
+        let spot = settings::WatchSpot { system: x.id, name: x.name.clone(), jumps: x.distance };
+        let end = !matches!(column, "system" | "region");
+        cell.menu(k, end, &watchlist::spot_menu(&sig.id, spot))
     })
     .on_sort(|s: &mut State, col, dir, _| sort_spots(s.page_mut(), col, dir))
     .on_select(|s: &mut State, id, _| s.page_mut().spot_selected = spot_id(id))
@@ -2063,8 +2142,38 @@ pub const SCENES: &[(&str, fn(&mut State))] =
         ("demo-settings-skyhooks", demo_settings_skyhooks),
         ("demo-skyhook-hint", demo_skyhook_hint),
         ("demo-exit-skyhooks", demo_exit_skyhooks),
-        ("demo-skyhook-marks", demo_skyhook_marks),
+        ("demo-add-connection", demo_add_connection),
+        ("demo-mine", demo_mine),
+        ("demo-edit-connection", demo_edit_connection),
     ];
+
+/// The add connection dialog, a system being searched for.
+fn demo_add_connection(s: &mut State) {
+    demo(s);
+    manual::open_add(s);
+    s.conn.search = SystemSearch::new("Dodi");
+    s.conn.search.edit.focused = true;
+    search_edited(s, Field::Conn);
+}
+
+/// A connection the user added, on the Thera page.
+fn demo_mine(s: &mut State) {
+    demo(s);
+    manual::open_add(s);
+    s.conn.pick = universe::universe().find("Dodixie");
+    s.conn.hub_sig = TextEdit::new("KXT-114");
+    manual::submit(s);
+    s.flash = None;
+}
+
+/// The edit dialog on a connection the user added.
+fn demo_edit_connection(s: &mut State) {
+    demo_mine(s);
+    if let Some(id) = s.manual.first().map(|m| m.id.clone()) {
+        manual::open_edit(s, &id);
+        s.conn.life = 1;
+    }
+}
 
 /// The skyhooks page, the fixture's windows moved so some are open and others soon.
 fn demo_skyhooks(s: &mut State) {
@@ -2091,21 +2200,6 @@ fn demo_exit_skyhooks(s: &mut State) {
         s.pages[0].table.select(id.clone());
         s.current = 0;
         select_connection(s, &id);
-    }
-}
-
-/// The skyhooks page with a few marked "Low amount" or "Done".
-fn demo_skyhook_marks(s: &mut State) {
-    use skyhook_page::{Mark, toggle_mark};
-    demo_skyhooks(s);
-    let rows: Vec<(u64, String)> = s.sky_rows.iter().map(|t| (t.planet_id, t.exit.clone())).take(3).collect();
-    for (i, (id, exit)) in rows.iter().enumerate() {
-        if i != 1 {
-            toggle_mark(s, *id, Mark::Done, exit);
-        }
-        if i != 0 {
-            toggle_mark(s, *id, Mark::Low, exit);
-        }
     }
 }
 
