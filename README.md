@@ -164,6 +164,8 @@ cargo run --example make_icon
 | `src/hubs.rs` | The hub pages: state, refresh thread, filters, route search, hunting spots, view |
 | `src/hubs/poi.rs` | The points of interest page |
 | `src/hubs/skyhook_page.rs` | The raidable skyhooks page |
+| `src/hubs/watchlist.rs` | The watchlist window, and the tables' right-click menus |
+| `src/hubs/manual.rs` | Your own connections, and handing them over to EVE-Scout's |
 | `src/skyhooks.rs` | ESI's raidable skyhooks, and the closest exit to each |
 | `src/api.rs` | EVE-Scout client |
 | `src/universe.rs` | Stargate map (system search, routes), ESI hourly stats, hunting spot search |
